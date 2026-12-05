@@ -1,0 +1,110 @@
+"""Main FastAPI entrypoint for BrightInfoTech Python Examination Portal."""
+
+from contextlib import asynccontextmanager
+import logging
+
+import anyio
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api import admin_exams, admin_management, admin_questions, auth, student_exam
+from app.core.config import get_settings
+from app.core.database import SessionLocal, init_db
+from app.models.models import Admin, InstituteSettings
+from app.security.auth import hash_password
+from app.services.ai_provider_manager import ensure_default_ai_providers
+
+logger = logging.getLogger(__name__)
+
+
+def bootstrap_initial_data() -> None:
+    """Initialize DB tables, default institute settings, AI providers, and optional initial Admin."""
+    settings = get_settings()
+    settings.validate_production_secrets()
+    init_db()
+
+    db = SessionLocal()
+    try:
+        if not db.query(InstituteSettings).first():
+            db.add(InstituteSettings(default_email_provider="manual"))
+            db.commit()
+        ensure_default_ai_providers(db)
+
+        if settings.INITIAL_ADMIN_EMAIL and settings.INITIAL_ADMIN_PASSWORD:
+            email = settings.INITIAL_ADMIN_EMAIL.strip().lower()
+            existing = db.query(Admin).filter(Admin.email == email).first()
+            if not existing:
+                db.add(
+                    Admin(
+                        email=email,
+                        full_name=settings.INITIAL_ADMIN_NAME,
+                        password_hash=hash_password(settings.INITIAL_ADMIN_PASSWORD),
+                        is_active=True,
+                    )
+                )
+                db.commit()
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = max(int(limiter.total_tokens), 128)
+    except Exception:  # noqa: BLE001
+        pass
+    bootstrap_initial_data()
+    yield
+
+
+settings = get_settings()
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Exam-Session-Token",
+    ],
+)
+
+
+@app.exception_handler(Exception)
+async def global_safe_exception_handler(_request: Request, exc: Exception):
+    logger.exception("Unhandled server exception sanitized from client response: %s", exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=()"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy", "service": settings.APP_NAME, "env": settings.APP_ENV}
+
+
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(admin_management.router, prefix="/api/v1")
+app.include_router(admin_questions.router, prefix="/api/v1")
+app.include_router(admin_exams.router, prefix="/api/v1")
+app.include_router(student_exam.router, prefix="/api/v1")

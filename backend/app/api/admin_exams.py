@@ -1,0 +1,2379 @@
+"""Admin Exam Management, Shared Question Bank Pre-Generation, Paper Assembly, Monitoring, and Analytics APIs."""
+
+from datetime import datetime, timedelta, timezone
+import threading
+from typing import Any, Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.ai.question_generator import (
+    AIProviderError,
+    _resolve_model_for_provider,
+    compute_question_fingerprint,
+    generate_questions_from_syllabus,
+)
+from app.ai.syllabus_parser import extract_syllabus_document_text
+from app.core.config import get_settings
+from app.core.database import SessionLocal, get_db
+from app.exam_engine.evaluator import build_detailed_result_payload, build_result_pdf, build_results_excel
+from app.models.models import (
+    AIGenerationLog,
+    Admin,
+    Batch,
+    BatchStudent,
+    Exam,
+    ExamAccessCode,
+    ExamAssignment,
+    ExamAttempt,
+    ExamGenerationJob,
+    ExamGenerationLog,
+    ExamMonitoringEvent,
+    ExamQuestionAllocation,
+    InstituteSettings,
+    ProctoringEvidence,
+    QuestionBank,
+    ResultReport,
+    SecurityAuditLog,
+    Student,
+    StudentExamPaper,
+    StudentExamPaperQuestion,
+)
+from app.schemas.schemas import (
+    AIGenerateRequest,
+    ExamCreate,
+    ExamOut,
+    ExamUpdate,
+    GeneratePapersRequest,
+    PermanentDeleteExamRequest,
+    RegenerateStudentPaperRequest,
+)
+from app.security.auth import generate_access_code, get_current_admin, hash_access_code
+from app.services.ai_provider_manager import get_ordered_provider_chain
+from app.services.code_distribution import (
+    build_student_codes_excel,
+    build_student_instructions_pdf,
+    ensure_exam_access_codes,
+    get_exam_access_codes_summary,
+    sanitize_exam_filename,
+)
+from app.services.paper_generation_service import (
+    compute_question_bank_readiness,
+    compute_shared_bank_targets,
+    generate_and_prepare_exam_papers,
+    regenerate_single_student_paper,
+)
+from app.services.proctoring_analyzer import (
+    build_exam_report_excel,
+    build_exam_summary_pdf,
+    build_full_exam_report,
+    build_individual_student_report_pdf,
+)
+
+IST_TZ = ZoneInfo("Asia/Kolkata")
+router = APIRouter(prefix="/admin", tags=["Admin Exams & Results"])
+
+
+class InvitationDispatchRequest(BaseModel):
+    student_ids: Optional[List[str]] = None
+    send_email: bool = False
+    force_resend: bool = False
+    async_queue: bool = False
+
+
+class RegenerateCodeRequest(BaseModel):
+    send_email: bool = False
+
+
+class AllocateRequest(BaseModel):
+    force_reallocate: bool = False
+
+
+class ReminderDispatchRequest(BaseModel):
+    reminder_type: Literal["24h", "1h", "start"] = "1h"
+
+
+def _exam_total_questions(exam_like: Any) -> int:
+    return (
+        int(getattr(exam_like, "mcq_count", 0) or 0)
+        + int(getattr(exam_like, "output_count", 0) or 0)
+        + int(getattr(exam_like, "coding_count", 0) or 0)
+    )
+
+
+def _compute_latest_start_time_str(exam_date, start_time, end_time, duration_minutes: int) -> Optional[str]:
+    if not exam_date or not start_time or not end_time or not duration_minutes:
+        return None
+    start_dt = datetime.combine(exam_date, start_time, tzinfo=IST_TZ)
+    end_dt = datetime.combine(exam_date, end_time, tzinfo=IST_TZ)
+    latest_dt = end_dt - timedelta(minutes=int(duration_minutes))
+    if latest_dt < start_dt:
+        return None
+    return latest_dt.strftime("%H:%M")
+
+
+def _validate_exam_configuration(
+    *,
+    total_marks: float,
+    passing_marks: float,
+    mcq_count: int,
+    multiple_select_count: int,
+    output_count: int,
+    debugging_count: int,
+    coding_count: int,
+    conceptual_count: int,
+    easy_count: int,
+    medium_count: int,
+    hard_count: int,
+    syllabus_topics: List[str],
+    syllabus_text: Optional[str],
+    exam_date,
+    start_time,
+    end_time,
+    duration_minutes: int,
+) -> None:
+    if passing_marks > total_marks:
+        raise HTTPException(status_code=400, detail="Passing marks cannot exceed total marks.")
+    if multiple_select_count > 0 or debugging_count > 0 or conceptual_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Only MCQ, Output Prediction, and Programming / Coding question types are allowed.",
+        )
+    total_q = mcq_count + output_count + coding_count
+    if total_q <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Configure at least 1 question across MCQ, Output Prediction, and Programming.",
+        )
+    diff_sum = easy_count + medium_count + hard_count
+    if diff_sum > 0 and diff_sum != total_q:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Difficulty distribution (Easy+Medium+Hard = {diff_sum}) must equal total question count ({total_q}).",
+        )
+    cleaned_topics = [t.strip() for t in (syllabus_topics or []) if t and t.strip()]
+    if not cleaned_topics and not (syllabus_text and syllabus_text.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one syllabus topic or upload syllabus reference content.",
+        )
+    if end_time <= start_time:
+        raise HTTPException(
+            status_code=400,
+            detail="Exam availability end time must be after start time.",
+        )
+    start_dt = datetime.combine(exam_date, start_time, tzinfo=IST_TZ)
+    end_dt = datetime.combine(exam_date, end_time, tzinfo=IST_TZ)
+    window_minutes = int((end_dt - start_dt).total_seconds() // 60)
+    if duration_minutes > window_minutes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Exam duration ({duration_minutes} minutes) exceeds the availability window ({window_minutes} minutes between {str(start_time)[:5]} and {str(end_time)[:5]} IST).",
+        )
+
+
+def _serialize_exam(db: Session, exam: Exam) -> ExamOut:
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+    assigned_sids = [a.student_id for a in assignments]
+    assigned_cnt = len(assigned_sids)
+    allocated_cnt = (
+        db.query(ExamQuestionAllocation.student_id)
+        .filter(ExamQuestionAllocation.exam_id == exam.id)
+        .distinct()
+        .count()
+    )
+    attempt_cnt = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam.id).count()
+    batch_ids_list = list(getattr(exam, "batch_ids", None) or ([] if not exam.batch_id else [exam.batch_id]))
+    if exam.batch_id and exam.batch_id not in batch_ids_list:
+        batch_ids_list.insert(0, exam.batch_id)
+
+    batch_names = []
+    if batch_ids_list:
+        batches = db.query(Batch).filter(Batch.id.in_(batch_ids_list)).all()
+        batch_names = [b.name for b in batches]
+    batch_name = ", ".join(batch_names) if batch_names else None
+
+    return ExamOut(
+        id=exam.id,
+        title=exam.title,
+        description=exam.description,
+        course_name=exam.course_name,
+        batch_id=exam.batch_id,
+        batch_ids=batch_ids_list,
+        batch_name=batch_name,
+        assigned_student_ids=assigned_sids,
+        syllabus_topics=exam.syllabus_topics or [],
+        has_syllabus_document=bool(exam.syllabus_text and exam.syllabus_text.strip()),
+        exam_date=exam.exam_date,
+        start_time=exam.start_time,
+        end_time=exam.end_time,
+        duration_minutes=exam.duration_minutes,
+        total_marks=exam.total_marks,
+        passing_marks=exam.passing_marks,
+        passing_percentage=exam.passing_percentage,
+        mcq_count=exam.mcq_count,
+        multiple_select_count=exam.multiple_select_count,
+        output_count=exam.output_count,
+        debugging_count=exam.debugging_count,
+        coding_count=exam.coding_count,
+        conceptual_count=exam.conceptual_count,
+        easy_count=exam.easy_count,
+        medium_count=exam.medium_count,
+        hard_count=exam.hard_count,
+        difficulty=exam.difficulty,
+        negative_marking_enabled=exam.negative_marking_enabled,
+        negative_marks_per_wrong=exam.negative_marks_per_wrong,
+        randomize_questions=exam.randomize_questions,
+        randomize_options=exam.randomize_options,
+        allow_navigation=exam.allow_navigation,
+        max_attempts=exam.max_attempts,
+        warning_threshold=exam.warning_threshold,
+        max_tab_switches=int(getattr(exam, "max_tab_switches", 2) or 2),
+        remind_24h=exam.remind_24h,
+        remind_1h=exam.remind_1h,
+        remind_on_start=exam.remind_on_start,
+        require_camera_proctoring=exam.require_camera_proctoring,
+        require_fullscreen=exam.require_fullscreen,
+        monitor_tab_switch=bool(getattr(exam, "monitor_tab_switch", True)),
+        detect_multiple_faces=bool(getattr(exam, "detect_multiple_faces", True)),
+        detect_no_face=bool(getattr(exam, "detect_no_face", True)),
+        require_microphone=bool(getattr(exam, "require_microphone", False)),
+        capture_evidence=bool(getattr(exam, "capture_evidence", False)),
+        evidence_retention_days=int(getattr(exam, "evidence_retention_days", 30) or 30),
+        allow_question_pool_reuse=exam.allow_question_pool_reuse,
+        max_tokens_budget=exam.max_tokens_budget,
+        max_tokens_per_student=exam.max_tokens_per_student,
+        question_bank_version=int(getattr(exam, "question_bank_version", 1) or 1),
+        papers_ready=bool(getattr(exam, "papers_ready", False)),
+        selected_ai_provider=getattr(exam, "selected_ai_provider", None),
+        selected_ai_model=getattr(exam, "selected_ai_model", None),
+        paper_reserve_ratio=float(getattr(exam, "paper_reserve_ratio", 1.5) or 1.5),
+        reference_study_material=getattr(exam, "reference_study_material", None),
+        latest_start_time=_compute_latest_start_time_str(
+            exam.exam_date, exam.start_time, exam.end_time, exam.duration_minutes
+        ),
+        results_released=exam.results_released,
+        instructions=exam.instructions,
+        status=exam.status,
+        is_archived=bool(getattr(exam, "is_archived", False)),
+        archived_at=getattr(exam, "archived_at", None),
+        archived_by=getattr(exam, "archived_by", None),
+        pre_archive_status=getattr(exam, "pre_archive_status", None),
+        assigned_student_count=assigned_cnt,
+        allocated_student_count=allocated_cnt,
+        attempt_count=attempt_cnt,
+        created_at=exam.created_at,
+    )
+
+
+def _sync_exam_assignments(
+    db: Session,
+    exam: Exam,
+    batch_id: str | None,
+    batch_ids: List[str] | None,
+    explicit_student_ids: List[str],
+) -> int:
+    """Strictly assign ONLY selected students/batches (0 batches + 0 students => 0 assigned)."""
+    target_ids = set(explicit_student_ids or [])
+    all_batch_ids = set(batch_ids or [])
+    if batch_id:
+        all_batch_ids.add(batch_id)
+
+    if all_batch_ids:
+        links = db.query(BatchStudent).filter(BatchStudent.batch_id.in_(list(all_batch_ids))).all()
+        for link in links:
+            target_ids.add(link.student_id)
+
+    db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).delete()
+    count = 0
+    for sid in target_ids:
+        student = db.query(Student).filter(Student.id == sid, Student.is_active.is_(True)).first()
+        if student:
+            db.add(ExamAssignment(exam_id=exam.id, student_id=sid))
+            count += 1
+    return count
+
+
+def _issue_codes_and_send_for_exam(
+    db: Session,
+    exam: Exam,
+    *,
+    student_ids: Optional[List[str]] = None,
+    force_regenerate: bool = False,
+    actor_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    **_unused_kwargs,
+) -> Dict[str, Any]:
+    """Generate unique single-use access codes for assigned students (Excel distribution only; no email sending)."""
+    code_summary = ensure_exam_access_codes(
+        db,
+        exam,
+        student_ids=student_ids,
+        force_regenerate=force_regenerate,
+        actor_id=actor_id,
+        actor_email=actor_email,
+    )
+    if code_summary["total_eligible"] == 0:
+        raise HTTPException(status_code=400, detail="No assigned students found for access code generation.")
+
+    dispatched = []
+    for row in code_summary["results"]:
+        sid = row["student_id"]
+        raw_code = row["access_code"]
+        student = db.query(Student).filter(Student.id == sid).first()
+        if not student:
+            continue
+
+        dispatched.append({
+            "student_id": student.id,
+            "student_name": student.full_name,
+            "email": student.email,
+            "access_code": "(already used)" if row["status"] == "used" else raw_code,
+            "email_status": "excel_ready",
+            "error": None,
+        })
+
+    return {
+        "exam_id": exam.id,
+        "total_dispatched": len(dispatched),
+        "newly_generated": code_summary["newly_generated"],
+        "reused_existing": code_summary["reused_existing"],
+        "dispatches": dispatched,
+        "results": dispatched,
+    }
+
+
+# --- Syllabus Document Parser ---
+
+@router.post("/exams/parse-syllabus-doc")
+async def parse_syllabus_document(
+    file: UploadFile = File(...),
+    _admin: Admin = Depends(get_current_admin),
+):
+    raw_bytes = await file.read()
+    try:
+        extracted = extract_syllabus_document_text(file.filename or "syllabus.txt", raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "filename": file.filename,
+        "extracted_length": len(extracted),
+        "syllabus_text": extracted,
+    }
+
+
+# --- Exam CRUD ---
+
+@router.get("/exams", response_model=List[ExamOut])
+def list_exams(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    include_archived: bool = Query(default=False),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Exam)
+    if not include_archived:
+        query = query.filter(Exam.is_archived.is_(False), Exam.status != "archived")
+    if status_filter:
+        query = query.filter(Exam.status == status_filter)
+    exams = query.order_by(Exam.exam_date.desc(), Exam.created_at.desc()).all()
+    return [_serialize_exam(db, e) for e in exams]
+
+
+@router.get("/exams/archived")
+def list_archived_exams(
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return archived exams with full historical participation metrics for Admin Console."""
+    archived_exams = (
+        db.query(Exam)
+        .filter((Exam.is_archived.is_(True)) | (Exam.status == "archived"))
+        .order_by(Exam.archived_at.desc(), Exam.created_at.desc())
+        .all()
+    )
+    items = []
+    for ex in archived_exams:
+        assigned_cnt = db.query(ExamAssignment).filter(ExamAssignment.exam_id == ex.id).count()
+        attempted_cnt = (
+            db.query(ExamAttempt.student_id)
+            .filter(ExamAttempt.exam_id == ex.id)
+            .distinct()
+            .count()
+        )
+        completed_cnt = (
+            db.query(ExamAttempt.student_id)
+            .filter(ExamAttempt.exam_id == ex.id, ExamAttempt.status.in_(["submitted", "auto_submitted"]))
+            .distinct()
+            .count()
+        )
+        arch_admin = db.query(Admin).filter(Admin.id == ex.archived_by).first() if ex.archived_by else None
+        items.append({
+            "exam_id": ex.id,
+            "exam_name": ex.title,
+            "course_name": ex.course_name,
+            "exam_date": str(ex.exam_date),
+            "created_at": ex.created_at,
+            "archived_at": ex.archived_at,
+            "archived_by": ex.archived_by,
+            "archived_by_email": arch_admin.email if arch_admin else None,
+            "assigned_students": assigned_cnt,
+            "attempted_students": attempted_cnt,
+            "completed_students": completed_cnt,
+            "status": ex.status,
+            "pre_archive_status": ex.pre_archive_status or "draft",
+        })
+    return items
+
+
+@router.post("/exams", response_model=ExamOut, status_code=status.HTTP_201_CREATED)
+def create_exam(
+    payload: ExamCreate,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    merged_batch_ids = list(dict.fromkeys([*(payload.batch_ids or []), *([payload.batch_id] if payload.batch_id else [])]))
+    for bid in merged_batch_ids:
+        batch = db.query(Batch).filter(Batch.id == bid).first()
+        if not batch:
+            raise HTTPException(status_code=404, detail="Selected batch not found.")
+
+    passing_marks = (
+        round(payload.passing_marks, 2)
+        if payload.passing_marks is not None
+        else round(payload.total_marks * (payload.passing_percentage / 100.0), 2)
+    )
+    passing_pct = round((passing_marks / payload.total_marks) * 100.0, 2) if payload.total_marks > 0 else payload.passing_percentage
+
+    cleaned_topics = [t.strip() for t in payload.syllabus_topics if t and t.strip()]
+    _validate_exam_configuration(
+        total_marks=payload.total_marks,
+        passing_marks=passing_marks,
+        mcq_count=payload.mcq_count,
+        multiple_select_count=payload.multiple_select_count,
+        output_count=payload.output_count,
+        debugging_count=payload.debugging_count,
+        coding_count=payload.coding_count,
+        conceptual_count=payload.conceptual_count,
+        easy_count=payload.easy_count,
+        medium_count=payload.medium_count,
+        hard_count=payload.hard_count,
+        syllabus_topics=cleaned_topics,
+        syllabus_text=payload.syllabus_text,
+        exam_date=payload.exam_date,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        duration_minutes=payload.duration_minutes,
+    )
+
+    primary_batch_id = payload.batch_id or (merged_batch_ids[0] if merged_batch_ids else None)
+    exam = Exam(
+        title=payload.title.strip(),
+        description=payload.description,
+        course_name=payload.course_name.strip(),
+        batch_id=primary_batch_id,
+        batch_ids=merged_batch_ids,
+        syllabus_topics=cleaned_topics,
+        syllabus_text=payload.syllabus_text.strip() if payload.syllabus_text else None,
+        exam_date=payload.exam_date,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        duration_minutes=payload.duration_minutes,
+        total_marks=payload.total_marks,
+        passing_marks=passing_marks,
+        passing_percentage=passing_pct,
+        mcq_count=payload.mcq_count,
+        multiple_select_count=payload.multiple_select_count,
+        output_count=payload.output_count,
+        debugging_count=payload.debugging_count,
+        coding_count=payload.coding_count,
+        conceptual_count=payload.conceptual_count,
+        easy_count=payload.easy_count,
+        medium_count=payload.medium_count,
+        hard_count=payload.hard_count,
+        difficulty=payload.difficulty,
+        negative_marking_enabled=payload.negative_marking_enabled,
+        negative_marks_per_wrong=payload.negative_marks_per_wrong,
+        randomize_questions=payload.randomize_questions,
+        randomize_options=payload.randomize_options,
+        allow_navigation=payload.allow_navigation,
+        max_attempts=payload.max_attempts,
+        warning_threshold=payload.warning_threshold,
+        max_tab_switches=payload.max_tab_switches,
+        remind_24h=payload.remind_24h,
+        remind_1h=payload.remind_1h,
+        remind_on_start=payload.remind_on_start,
+        require_camera_proctoring=payload.require_camera_proctoring,
+        require_fullscreen=payload.require_fullscreen,
+        monitor_tab_switch=payload.monitor_tab_switch,
+        detect_multiple_faces=payload.detect_multiple_faces,
+        detect_no_face=payload.detect_no_face,
+        require_microphone=payload.require_microphone,
+        capture_evidence=payload.capture_evidence,
+        evidence_retention_days=payload.evidence_retention_days,
+        allow_question_pool_reuse=payload.allow_question_pool_reuse,
+        max_tokens_budget=payload.max_tokens_budget if payload.max_tokens_budget is not None else 200000,
+        max_tokens_per_student=payload.max_tokens_per_student if payload.max_tokens_per_student is not None else 12000,
+        selected_ai_provider=payload.selected_ai_provider,
+        selected_ai_model=payload.selected_ai_model,
+        paper_reserve_ratio=payload.paper_reserve_ratio,
+        reference_study_material=payload.reference_study_material,
+        papers_ready=False,
+        results_released=payload.results_released,
+        instructions=payload.instructions,
+        status="draft",
+        is_archived=False,
+        created_by=admin.id,
+    )
+    db.add(exam)
+    db.flush()
+    assigned_cnt = _sync_exam_assignments(db, exam, primary_batch_id, merged_batch_ids, payload.student_ids)
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_created",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"title": exam.title, "assigned_count": assigned_cnt, "batch_ids": merged_batch_ids},
+    ))
+    if assigned_cnt > 0:
+        db.add(SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="students_assigned",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"assigned_count": assigned_cnt, "batch_ids": merged_batch_ids},
+        ))
+    db.commit()
+    db.refresh(exam)
+    return _serialize_exam(db, exam)
+
+
+@router.get("/exams/{exam_id}", response_model=ExamOut)
+def get_exam(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _serialize_exam(db, exam)
+
+
+@router.put("/exams/{exam_id}", response_model=ExamOut)
+def update_exam(
+    exam_id: str,
+    payload: ExamUpdate,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    data = payload.model_dump(exclude_unset=True)
+    if exam.status in ("live", "active", "completed"):
+        allowed_live_fields = {"results_released", "status", "end_time", "exam_date", "start_time"}
+        disallowed = set(data.keys()) - allowed_live_fields
+        if disallowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot modify {sorted(disallowed)} once exam is {exam.status}.",
+            )
+
+    student_ids = data.pop("student_ids", None)
+    batch_ids_in = data.pop("batch_ids", None)
+    for field, val in data.items():
+        if field == "syllabus_topics" and val is not None:
+            val = [t.strip() for t in val if t and t.strip()]
+        setattr(exam, field, val)
+    if batch_ids_in is not None:
+        exam.batch_ids = batch_ids_in
+        exam.batch_id = data.get("batch_id") or (batch_ids_in[0] if batch_ids_in else None)
+    elif "batch_id" in data:
+        exam.batch_ids = [data["batch_id"]] if data["batch_id"] else []
+
+    if "passing_marks" not in data and ("passing_percentage" in data or "total_marks" in data):
+        exam.passing_marks = round(exam.total_marks * (exam.passing_percentage / 100.0), 2)
+    elif "passing_marks" in data and exam.total_marks > 0:
+        exam.passing_percentage = round((exam.passing_marks / exam.total_marks) * 100.0, 2)
+
+    _validate_exam_configuration(
+        total_marks=exam.total_marks,
+        passing_marks=exam.passing_marks,
+        mcq_count=exam.mcq_count,
+        multiple_select_count=exam.multiple_select_count,
+        output_count=exam.output_count,
+        debugging_count=exam.debugging_count,
+        coding_count=exam.coding_count,
+        conceptual_count=exam.conceptual_count,
+        easy_count=exam.easy_count,
+        medium_count=exam.medium_count,
+        hard_count=exam.hard_count,
+        syllabus_topics=exam.syllabus_topics or [],
+        syllabus_text=exam.syllabus_text,
+        exam_date=exam.exam_date,
+        start_time=exam.start_time,
+        end_time=exam.end_time,
+        duration_minutes=exam.duration_minutes,
+    )
+    if any(
+        k in data
+        for k in ("mcq_count", "output_count", "coding_count", "syllabus_topics", "syllabus_text", "difficulty", "total_marks")
+    ):
+        exam.papers_ready = False
+
+    if student_ids is not None or "batch_id" in data or batch_ids_in is not None:
+        assigned_cnt = _sync_exam_assignments(
+            db,
+            exam,
+            exam.batch_id,
+            exam.batch_ids or [],
+            student_ids if student_ids is not None else [a.student_id for a in db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()],
+        )
+        db.add(SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="students_assigned",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"assigned_count": assigned_cnt},
+        ))
+
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_updated",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"updated_fields": sorted(list(data.keys()))},
+    ))
+    db.commit()
+    db.refresh(exam)
+    return _serialize_exam(db, exam)
+
+
+@router.post("/exams/{exam_id}/allocate")
+def allocate_papers_endpoint(
+    exam_id: str,
+    _payload: AllocateRequest = AllocateRequest(),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """On-demand AI mode: no questions are pre-generated during publish."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    assigned_cnt = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).count()
+    allocated_cnt = (
+        db.query(ExamQuestionAllocation.student_id)
+        .filter(ExamQuestionAllocation.exam_id == exam.id)
+        .distinct()
+        .count()
+    )
+    return {
+        "success": True,
+        "mode": "on_demand",
+        "total_students": assigned_cnt,
+        "allocated_students": allocated_cnt,
+        "message": "On-demand AI mode is active. Personalized questions are generated when each student clicks Start Exam.",
+    }
+
+
+def _archive_exam_record(db: Session, exam: Exam, admin: Admin) -> Exam:
+    now_utc = datetime.now(timezone.utc)
+    if not exam.is_archived:
+        exam.pre_archive_status = exam.status
+        exam.is_archived = True
+        exam.status = "archived"
+        exam.archived_at = now_utc
+        exam.archived_by = admin.id
+        db.add(SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="exam_archived",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"title": exam.title, "pre_archive_status": exam.pre_archive_status},
+        ))
+        db.commit()
+        db.refresh(exam)
+    return exam
+
+
+@router.post("/exams/{exam_id}/archive", response_model=ExamOut)
+@router.delete("/exams/{exam_id}", response_model=ExamOut)
+def archive_exam(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Soft-delete / archive an exam without deleting assignments, access codes, attempts, answers, or reports."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _serialize_exam(db, _archive_exam_record(db, exam, admin))
+
+
+@router.post("/exams/{exam_id}/restore", response_model=ExamOut)
+def restore_archived_exam(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Restore an archived exam preserving existing assignments and visibility rules."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    if not exam.is_archived and exam.status != "archived":
+        raise HTTPException(status_code=400, detail="Exam is not archived.")
+    restored_status = exam.pre_archive_status or "draft"
+    if restored_status == "archived":
+        restored_status = "draft"
+    exam.is_archived = False
+    exam.status = restored_status
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_restored",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"title": exam.title, "restored_status": restored_status},
+    ))
+    db.commit()
+    db.refresh(exam)
+    return _serialize_exam(db, exam)
+
+
+@router.delete("/exams/{exam_id}/permanent")
+def permanently_delete_archived_exam(
+    exam_id: str,
+    payload: PermanentDeleteExamRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Strongly confirmed permanent deletion (only allowed for already-archived exams)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    if not exam.is_archived and exam.status != "archived":
+        raise HTTPException(status_code=400, detail="Only archived exams can be permanently deleted.")
+    if payload.confirm_title.strip() != exam.title.strip() or payload.confirm_phrase.strip() != "DELETE PERMANENTLY":
+        raise HTTPException(status_code=400, detail="Confirmation title or phrase did not match.")
+
+    title_copy = exam.title
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_deleted_permanently",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"title": title_copy},
+    ))
+    db.delete(exam)
+    db.commit()
+    return {"deleted": True, "exam_id": exam_id, "title": title_copy}
+
+
+@router.post("/exams/{exam_id}/status")
+def transition_exam_status(
+    exam_id: str,
+    new_status: str = Query(..., pattern="^(draft|published|scheduled|active|live|completed|cancelled|archived)$"),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Publish or transition exam lifecycle ONLY after every assigned student has a ready pre-generated paper."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    if new_status == "archived":
+        archived = _archive_exam_record(db, exam, admin)
+        return {"exam_id": archived.id, "status": archived.status, "is_archived": True}
+
+    ready_papers_cnt = 0
+    if new_status in ("published", "scheduled", "active", "live"):
+        if exam.is_archived:
+            raise HTTPException(status_code=400, detail="Restore archived exam before publishing.")
+        assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+        if not assignments:
+            raise HTTPException(status_code=400, detail="Assign at least one student or batch before publishing.")
+        total_q = _exam_total_questions(exam)
+        if total_q <= 0:
+            raise HTTPException(status_code=400, detail="Configure at least 1 question before publishing.")
+
+        assigned_sids = [a.student_id for a in assignments]
+        active_students = (
+            db.query(Student)
+            .filter(Student.id.in_(assigned_sids), Student.is_active.is_(True))
+            .all()
+        )
+        ready_papers = {
+            p.student_id: p
+            for p in db.query(StudentExamPaper)
+            .filter(
+                StudentExamPaper.exam_id == exam.id,
+                StudentExamPaper.is_active.is_(True),
+                StudentExamPaper.status == "ready",
+            )
+            .all()
+        }
+        missing_students = [
+            f"{s.full_name} ({s.student_code})"
+            for s in active_students
+            if s.id not in ready_papers or ready_papers[s.id].question_count != total_q
+        ]
+        if missing_students:
+            sample = ", ".join(missing_students[:5])
+            more = f" (+{len(missing_students) - 5} more)" if len(missing_students) > 5 else ""
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot publish examination until all assigned students have pre-generated question papers. Missing/incomplete papers for {len(missing_students)} student(s): {sample}{more}. Click 'Generate Question Papers' first.",
+            )
+        ready_papers_cnt = len(ready_papers)
+        exam.papers_ready = True
+
+    exam.status = new_status
+    if new_status == "cancelled":
+        now_utc = datetime.now(timezone.utc)
+        codes = db.query(ExamAccessCode).filter(ExamAccessCode.exam_id == exam.id, ExamAccessCode.is_active.is_(True)).all()
+        for c in codes:
+            c.is_active = False
+            c.revoked_at = now_utc
+        db.add(SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="exam_cancelled",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"revoked_codes": len(codes)},
+        ))
+    elif new_status in ("published", "scheduled", "active", "live"):
+        db.add(SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="exam_published",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"status": new_status, "ready_papers": ready_papers_cnt},
+        ))
+
+    db.commit()
+    db.refresh(exam)
+
+    code_generation_summary = None
+    if new_status in ("published", "scheduled", "active", "live"):
+        code_generation_summary = ensure_exam_access_codes(
+            db,
+            exam,
+            force_regenerate=False,
+            actor_id=admin.id,
+            actor_email=admin.email,
+        )
+
+    return {
+        "exam_id": exam.id,
+        "status": exam.status,
+        "papers_ready": bool(exam.papers_ready),
+        "pre_generated_papers": ready_papers_cnt,
+        "code_summary": code_generation_summary,
+    }
+
+
+# --- Pre-Generation Job, Shared Question Bank, Student Papers & Progress (Modules 1, 2, 6, 7, 11) ---
+
+def _serialize_generation_job(job: ExamGenerationJob, exam: Exam) -> Dict[str, Any]:
+    return {
+        "job_id": job.id,
+        "exam_id": exam.id,
+        "exam_title": exam.title,
+        "status": job.status,
+        "question_bank_version": job.question_bank_version,
+        "provider_selected": job.provider_selected,
+        "model_selected": job.model_selected,
+        "provider_used": job.provider_used,
+        "total_required_bank_questions": job.total_required_bank_questions,
+        "questions_generated": job.questions_generated,
+        "questions_validated": job.questions_validated,
+        "questions_reused": job.questions_reused,
+        "duplicate_questions": int(getattr(job, "duplicate_questions", 0) or 0),
+        "rejected_questions": int(getattr(job, "rejected_questions", 0) or 0),
+        "failed_questions": job.failed_questions,
+        "assigned_students_total": job.assigned_students_total,
+        "papers_generated": job.papers_generated,
+        "papers_failed": job.papers_failed,
+        "failed_students": job.failed_student_ids or [],
+        "prompt_tokens": job.prompt_tokens,
+        "completion_tokens": job.completion_tokens,
+        "total_tokens": job.total_tokens,
+        "estimated_cost_usd": job.estimated_cost_usd,
+        "token_budget": job.token_budget,
+        "papers_ready": bool(exam.papers_ready),
+        "error_message": job.error_message,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+        "updated_at": job.updated_at,
+    }
+
+
+def _run_generation_job_thread(
+    exam_id: str,
+    job_id: str,
+    preferred_provider: Optional[str],
+    preferred_model: Optional[str],
+    reserve_ratio: float,
+    resume: bool,
+    mode: str,
+    only_types: Optional[List[str]],
+    assemble_if_ready: bool,
+    admin_id: str,
+    admin_email: str,
+) -> None:
+    db = SessionLocal()
+    try:
+        generate_and_prepare_exam_papers(
+            db,
+            exam_id,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+            reserve_ratio=reserve_ratio,
+            resume=resume,
+            mode=mode,
+            only_types=only_types,
+            assemble_if_ready=assemble_if_ready,
+            admin_id=admin_id,
+            admin_email=admin_email,
+            existing_job_id=job_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        job = db.query(ExamGenerationJob).filter(ExamGenerationJob.id == job_id).first()
+        if job:
+            job.status = "failed"
+            job.error_message = str(exc)[:500]
+            job.completed_at = datetime.now(timezone.utc)
+            db.commit()
+    finally:
+        db.close()
+
+
+def _execute_generation_request(
+    db: Session,
+    exam: Exam,
+    payload: GeneratePapersRequest,
+    admin: Admin,
+    *,
+    mode_override: Optional[str] = None,
+    only_types_override: Optional[List[str]] = None,
+    assemble_override: Optional[bool] = None,
+):
+    if exam.is_archived or exam.status == "archived":
+        raise HTTPException(status_code=400, detail="Restore archived exam before generating papers.")
+    assigned_cnt = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).count()
+    if assigned_cnt == 0:
+        raise HTTPException(status_code=400, detail="Assign at least one student or batch before generating question papers.")
+
+    if payload.provider:
+        exam.selected_ai_provider = payload.provider
+    if payload.model is not None:
+        exam.selected_ai_model = payload.model
+    if payload.reserve_ratio:
+        exam.paper_reserve_ratio = payload.reserve_ratio
+    db.commit()
+
+    eff_mode = mode_override or payload.mode
+    eff_only_types = only_types_override if only_types_override is not None else payload.only_types
+    eff_assemble = assemble_override if assemble_override is not None else payload.assemble_if_ready
+
+    if payload.background:
+        targets = compute_shared_bank_targets(exam, assigned_cnt, reserve_ratio=payload.reserve_ratio)
+        job = ExamGenerationJob(
+            exam_id=exam.id,
+            status="running",
+            question_bank_version=int(getattr(exam, "question_bank_version", 1) or 1),
+            provider_selected=payload.provider or exam.selected_ai_provider,
+            model_selected=payload.model or exam.selected_ai_model,
+            total_required_bank_questions=sum(targets.values()),
+            assigned_students_total=assigned_cnt,
+            token_budget=int(getattr(exam, "max_tokens_budget", None) or 200000),
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        t = threading.Thread(
+            target=_run_generation_job_thread,
+            args=(
+                exam.id,
+                job.id,
+                payload.provider,
+                payload.model,
+                payload.reserve_ratio,
+                payload.resume,
+                eff_mode,
+                eff_only_types,
+                eff_assemble,
+                admin.id,
+                admin.email,
+            ),
+            daemon=True,
+        )
+        t.start()
+        out = _serialize_generation_job(job, exam)
+        out["readiness"] = compute_question_bank_readiness(db, exam, num_students=assigned_cnt, reserve_ratio=payload.reserve_ratio)
+        return out
+
+    try:
+        job = generate_and_prepare_exam_papers(
+            db,
+            exam.id,
+            preferred_provider=payload.provider,
+            preferred_model=payload.model,
+            reserve_ratio=payload.reserve_ratio,
+            resume=payload.resume,
+            mode=eff_mode,
+            only_types=eff_only_types,
+            assemble_if_ready=eff_assemble,
+            admin_id=admin.id,
+            admin_email=admin.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.refresh(exam)
+    out = _serialize_generation_job(job, exam)
+    out["readiness"] = compute_question_bank_readiness(db, exam, num_students=assigned_cnt, reserve_ratio=payload.reserve_ratio)
+    return out
+
+
+@router.post("/exams/{exam_id}/generate-papers")
+def trigger_exam_paper_generation(
+    exam_id: str,
+    payload: GeneratePapersRequest = Body(default=GeneratePapersRequest()),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Pre-generate shared QuestionBank and individual varied StudentExamPapers before publishing."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _execute_generation_request(db, exam, payload, admin)
+
+
+@router.post("/exams/{exam_id}/generate-bank")
+def generate_exam_question_bank_only(
+    exam_id: str,
+    payload: GeneratePapersRequest = Body(default=GeneratePapersRequest(mode="bank", assemble_if_ready=False)),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Generate shared Question Bank only without assembling student papers yet."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _execute_generation_request(db, exam, payload, admin, mode_override="bank", assemble_override=False)
+
+
+@router.post("/exams/{exam_id}/generate-missing")
+def generate_missing_exam_questions(
+    exam_id: str,
+    payload: GeneratePapersRequest = Body(default=GeneratePapersRequest(mode="missing")),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Regenerate ONLY missing question types/difficulties while preserving all validated bank items."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _execute_generation_request(db, exam, payload, admin, mode_override="missing")
+
+
+@router.post("/exams/{exam_id}/retry-failed-categories")
+def retry_failed_question_categories(
+    exam_id: str,
+    payload: GeneratePapersRequest = Body(default=GeneratePapersRequest(mode="missing")),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Identify incomplete/failed categories and generate strictly the missing shortfalls."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    readiness = compute_question_bank_readiness(db, exam, reserve_ratio=payload.reserve_ratio)
+    missing_types = [
+        qt for qt, info in (readiness.get("categories") or {}).items() if int(info.get("missing", 0)) > 0
+    ]
+    if not missing_types and readiness.get("ready_for_papers"):
+        return _execute_generation_request(db, exam, payload, admin, mode_override="assemble")
+    return _execute_generation_request(
+        db,
+        exam,
+        payload,
+        admin,
+        mode_override="missing",
+        only_types_override=missing_types or None,
+    )
+
+
+@router.post("/exams/{exam_id}/assemble-papers")
+def assemble_student_papers_from_bank(
+    exam_id: str,
+    payload: GeneratePapersRequest = Body(default=GeneratePapersRequest(mode="assemble")),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Verify Question Bank readiness and assemble student papers purely from DB with ZERO AI calls."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    readiness = compute_question_bank_readiness(db, exam, reserve_ratio=payload.reserve_ratio)
+    if not readiness["ready_for_papers"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Question bank is incomplete ({', '.join(readiness['missing_summary']) or 'quota mismatch'}). Generate missing questions before assembling papers.",
+        )
+    return _execute_generation_request(db, exam, payload, admin, mode_override="assemble")
+
+
+@router.get("/exams/{exam_id}/generation-status")
+def get_exam_generation_status(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return actual backend Question Bank & Student Paper generation progress (survives page refresh)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+    assigned_sids = [a.student_id for a in assignments]
+    active_students = (
+        db.query(Student).filter(Student.id.in_(assigned_sids), Student.is_active.is_(True)).all()
+        if assigned_sids
+        else []
+    )
+    bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
+    valid_bank_cnt = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.exam_id == exam.id,
+            QuestionBank.question_bank_version == bank_ver,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+        )
+        .count()
+    )
+    ready_papers = {
+        p.student_id: p
+        for p in db.query(StudentExamPaper)
+        .filter(StudentExamPaper.exam_id == exam.id, StudentExamPaper.is_active.is_(True), StudentExamPaper.status == "ready")
+        .all()
+    }
+    total_q = _exam_total_questions(exam)
+    missing_list = [
+        {"student_id": s.id, "student_name": s.full_name, "student_code": s.student_code, "reason": "Paper not yet generated"}
+        for s in active_students
+        if s.id not in ready_papers or ready_papers[s.id].question_count != total_q
+    ]
+    all_ready = len(active_students) > 0 and len(missing_list) == 0
+    if bool(exam.papers_ready) != all_ready:
+        exam.papers_ready = all_ready
+        db.commit()
+
+    latest_job = (
+        db.query(ExamGenerationJob)
+        .filter(ExamGenerationJob.exam_id == exam.id)
+        .order_by(ExamGenerationJob.created_at.desc())
+        .first()
+    )
+    targets = compute_shared_bank_targets(
+        exam,
+        len(active_students),
+        reserve_ratio=float(getattr(exam, "paper_reserve_ratio", 1.5) or 1.5),
+    )
+
+    readiness = compute_question_bank_readiness(
+        db,
+        exam,
+        num_students=len(active_students),
+        reserve_ratio=float(getattr(exam, "paper_reserve_ratio", 1.5) or 1.5),
+    )
+
+    if latest_job:
+        out = _serialize_generation_job(latest_job, exam)
+        if not out["failed_students"] and missing_list and latest_job.status != "running":
+            out["failed_students"] = missing_list
+        out["live_validated_questions"] = valid_bank_cnt
+        out["live_ready_papers"] = len(ready_papers)
+        out["live_assigned_students"] = len(active_students)
+        out["bank_targets"] = targets
+        out["readiness"] = readiness
+        return out
+
+    return {
+        "job_id": None,
+        "exam_id": exam.id,
+        "exam_title": exam.title,
+        "status": "ready" if all_ready else "not_started",
+        "question_bank_version": bank_ver,
+        "provider_selected": exam.selected_ai_provider,
+        "model_selected": exam.selected_ai_model,
+        "provider_used": None,
+        "total_required_bank_questions": sum(targets.values()),
+        "questions_generated": valid_bank_cnt,
+        "questions_validated": valid_bank_cnt,
+        "questions_reused": valid_bank_cnt,
+        "duplicate_questions": 0,
+        "rejected_questions": 0,
+        "failed_questions": 0,
+        "assigned_students_total": len(active_students),
+        "papers_generated": len(ready_papers),
+        "papers_failed": len(missing_list) if valid_bank_cnt > 0 else 0,
+        "failed_students": missing_list if valid_bank_cnt > 0 else [],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "token_budget": exam.max_tokens_budget,
+        "papers_ready": all_ready,
+        "error_message": None,
+        "live_validated_questions": valid_bank_cnt,
+        "live_ready_papers": len(ready_papers),
+        "live_assigned_students": len(active_students),
+        "bank_targets": targets,
+        "readiness": readiness,
+    }
+
+
+@router.get("/exams/{exam_id}/generation-logs")
+def get_exam_generation_logs(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(ExamGenerationLog)
+        .filter(ExamGenerationLog.exam_id == exam_id)
+        .order_by(ExamGenerationLog.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "job_id": r.job_id,
+            "provider": r.provider,
+            "model": r.model,
+            "stage": r.stage,
+            "status": r.status,
+            "batch_status": getattr(r, "batch_status", None),
+            "question_type_target": getattr(r, "question_type_target", None),
+            "requested_count": int(getattr(r, "requested_count", 0) or 0),
+            "generated_count": int(getattr(r, "generated_count", 0) or 0),
+            "parsed_count": int(getattr(r, "parsed_count", 0) or 0),
+            "validated_count": int(getattr(r, "validated_count", 0) or 0),
+            "duplicate_count": int(getattr(r, "duplicate_count", 0) or 0),
+            "rejected_count": int(getattr(r, "rejected_count", 0) or 0),
+            "saved_count": int(getattr(r, "saved_count", 0) or 0),
+            "questions_count": r.questions_count,
+            "total_tokens": r.total_tokens,
+            "estimated_cost_usd": r.estimated_cost_usd,
+            "message": r.message,
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/exams/{exam_id}/question-bank")
+def get_exam_question_bank(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-only preview of shared Question Bank for an examination (including answers & reference solutions)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    rows = (
+        db.query(QuestionBank)
+        .filter(QuestionBank.exam_id == exam.id)
+        .order_by(QuestionBank.question_type.asc(), QuestionBank.created_at.asc())
+        .all()
+    )
+    usage_rows = db.query(StudentExamPaperQuestion.question_id).filter(StudentExamPaperQuestion.exam_id == exam.id).all()
+    usage_counts: Dict[str, int] = {}
+    for (qid,) in usage_rows:
+        usage_counts[qid] = usage_counts.get(qid, 0) + 1
+
+    return [
+        {
+            "id": q.id,
+            "question_bank_version": getattr(q, "question_bank_version", 1),
+            "topic": q.topic,
+            "difficulty": q.difficulty,
+            "question_type": q.question_type,
+            "question_text": q.question_text,
+            "code_snippet": q.code_snippet,
+            "marks": q.marks,
+            "options": q.options,
+            "correct_answer": q.correct_answer,
+            "explanation": q.explanation,
+            "constraints": getattr(q, "constraints", None),
+            "input_description": getattr(q, "input_description", None),
+            "output_description": getattr(q, "output_description", None),
+            "starter_code": q.starter_code,
+            "reference_solution": getattr(q, "reference_solution", None),
+            "public_test_cases": q.public_test_cases,
+            "hidden_test_cases": q.hidden_test_cases,
+            "validation_status": getattr(q, "validation_status", "valid"),
+            "paper_usage_count": usage_counts.get(q.id, 0),
+            "created_at": q.created_at,
+        }
+        for q in rows
+    ]
+
+
+@router.post("/exams/{exam_id}/questions/{question_id}/regenerate")
+def regenerate_bank_question(
+    exam_id: str,
+    question_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Regenerate an individual QuestionBank entry using configured AI providers (blocked if live attempts exist)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    q = db.query(QuestionBank).filter(QuestionBank.id == question_id, QuestionBank.exam_id == exam_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found in exam bank.")
+    started_attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).count()
+    if started_attempts > 0:
+        raise HTTPException(status_code=400, detail="Cannot modify shared bank questions after student attempts have started.")
+
+    chain = get_ordered_provider_chain(db, preferred_provider=exam.selected_ai_provider, preferred_model=exam.selected_ai_model)
+    if not chain:
+        raise HTTPException(status_code=503, detail="No enabled AI provider available to regenerate this question.")
+
+    qt = q.question_type if q.question_type in ("mcq", "output_based", "coding") else "mcq"
+    req = AIGenerateRequest(
+        course_name=exam.course_name,
+        completed_topics=exam.syllabus_topics or [q.topic],
+        syllabus_text=exam.syllabus_text,
+        difficulty=q.difficulty if q.difficulty in ("easy", "medium", "hard") else "medium",
+        mcq_count=1 if qt == "mcq" else 0,
+        output_count=1 if qt == "output_based" else 0,
+        coding_count=1 if qt == "coding" else 0,
+        total_marks=q.marks,
+        additional_instructions=f"Generate one fresh replacement question on topic '{q.topic}'. Avoid repeating: {q.question_text[:80]}",
+    )
+
+    last_err = ""
+    for prov_cfg in chain:
+        try:
+            res = generate_questions_from_syllabus(
+                req,
+                provider_override=prov_cfg["provider"],
+                api_key_override=prov_cfg["api_key"],
+                model_override=_resolve_model_for_provider(prov_cfg["provider"], prov_cfg.get("model") or ""),
+                base_url_override=prov_cfg.get("base_url") or "",
+                avoid_stems=[q.question_text],
+                strict=False,
+                allowed_topics=list(exam.syllabus_topics or []),
+                allowed_types={qt},
+            )
+            matching = [cand for cand in res["questions"] if cand.get("question_type") == qt]
+            if not matching:
+                raise ValueError(f"Provider did not return a replacement '{qt}' question.")
+            item = matching[0]
+            q.topic = item.get("topic") or q.topic
+            q.question_text = item["question_text"]
+            q.code_snippet = item.get("code_snippet")
+            q.options = list(item.get("options") or [])
+            q.correct_answer = item.get("correct_answer")
+            q.explanation = item.get("explanation")
+            q.starter_code = item.get("starter_code")
+            q.reference_solution = item.get("reference_solution")
+            q.constraints = item.get("constraints")
+            q.input_description = item.get("input_description")
+            q.output_description = item.get("output_description")
+            q.public_test_cases = list(item.get("public_test_cases") or [])
+            q.hidden_test_cases = list(item.get("hidden_test_cases") or [])
+            q.question_fingerprint = compute_question_fingerprint(q.question_text, q.code_snippet)
+            q.validation_status = "valid"
+            db.add(ExamGenerationLog(
+                exam_id=exam.id,
+                provider=prov_cfg["provider"],
+                model=prov_cfg.get("model"),
+                stage="regenerate_question",
+                status="success",
+                questions_count=1,
+                message=f"Replaced question {q.id[:8]} ({qt})",
+            ))
+            db.add(SecurityAuditLog(
+                actor_role="admin",
+                actor_id=admin.id,
+                actor_identifier=admin.email,
+                event_type="question_regenerated",
+                exam_id=exam.id,
+                target_type="question",
+                target_id=q.id,
+            ))
+            db.commit()
+            db.refresh(q)
+            return {"regenerated": True, "question_id": q.id, "question_text": q.question_text, "provider": prov_cfg["provider"]}
+        except (AIProviderError, ValueError, Exception) as exc:  # noqa: BLE001
+            last_err = getattr(exc, "user_message", None) or str(exc)
+            continue
+
+    raise HTTPException(status_code=502, detail=f"Failed to regenerate question: {last_err}")
+
+
+@router.get("/exams/{exam_id}/papers")
+def list_exam_student_papers(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """List pre-generated StudentExamPapers with version, immutability status, and question summaries."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    papers = (
+        db.query(StudentExamPaper)
+        .filter(StudentExamPaper.exam_id == exam.id, StudentExamPaper.is_active.is_(True))
+        .order_by(StudentExamPaper.generated_at.desc())
+        .all()
+    )
+    students_map = {s.id: s for s in db.query(Student).filter(Student.id.in_([p.student_id for p in papers])).all()} if papers else {}
+    attempts_map = {
+        a.student_id: a
+        for a in db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam.id).all()
+    }
+    return [
+        {
+            "paper_id": p.id,
+            "exam_id": p.exam_id,
+            "student_id": p.student_id,
+            "student_name": students_map[p.student_id].full_name if p.student_id in students_map else "Unknown",
+            "student_code": students_map[p.student_id].student_code if p.student_id in students_map else "",
+            "paper_version": p.paper_version,
+            "question_bank_version": p.question_bank_version,
+            "status": p.status,
+            "question_count": p.question_count,
+            "total_marks": p.total_marks,
+            "provider_used": p.provider_used,
+            "generated_at": p.generated_at,
+            "attempt_started": p.student_id in attempts_map,
+            "attempt_status": attempts_map[p.student_id].status if p.student_id in attempts_map else "not_started",
+        }
+        for p in papers
+    ]
+
+
+@router.get("/exams/{exam_id}/papers/{paper_id}")
+def preview_student_exam_paper(
+    exam_id: str,
+    paper_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-only preview of an individual pre-generated student paper."""
+    paper = db.query(StudentExamPaper).filter(StudentExamPaper.id == paper_id, StudentExamPaper.exam_id == exam_id).first()
+    if not paper:
+        raise HTTPException(status_code=404, detail="Student paper not found.")
+    student = db.query(Student).filter(Student.id == paper.student_id).first()
+    pqs = (
+        db.query(StudentExamPaperQuestion)
+        .filter(StudentExamPaperQuestion.paper_id == paper.id)
+        .order_by(StudentExamPaperQuestion.question_order.asc())
+        .all()
+    )
+    q_map = {
+        q.id: q
+        for q in db.query(QuestionBank).filter(QuestionBank.id.in_([pq.question_id for pq in pqs])).all()
+    } if pqs else {}
+
+    questions_out = []
+    for pq in pqs:
+        q = q_map.get(pq.question_id)
+        if not q:
+            continue
+        ordered_opts = [q.options[i] for i in pq.option_order] if q.options and pq.option_order and len(pq.option_order) == len(q.options) else list(q.options or [])
+        questions_out.append({
+            "question_order": pq.question_order,
+            "question_id": q.id,
+            "question_type": q.question_type,
+            "difficulty": q.difficulty,
+            "topic": q.topic,
+            "marks": pq.allocated_marks,
+            "question_text": q.question_text,
+            "code_snippet": q.code_snippet,
+            "options": ordered_opts,
+            "correct_answer": q.correct_answer,
+            "reference_solution": getattr(q, "reference_solution", None),
+        })
+
+    return {
+        "paper_id": paper.id,
+        "exam_id": paper.exam_id,
+        "student_id": paper.student_id,
+        "student_name": student.full_name if student else "Unknown",
+        "student_code": student.student_code if student else "",
+        "paper_version": paper.paper_version,
+        "question_bank_version": paper.question_bank_version,
+        "status": paper.status,
+        "generated_at": paper.generated_at,
+        "questions": questions_out,
+    }
+
+
+@router.post("/exams/{exam_id}/students/{student_id}/regenerate-paper")
+def regenerate_student_paper_endpoint(
+    exam_id: str,
+    student_id: str,
+    payload: RegenerateStudentPaperRequest = Body(default=RegenerateStudentPaperRequest()),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Regenerate a specific student's paper before they start the exam, invalidating prior version."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    try:
+        paper = regenerate_single_student_paper(
+            db,
+            exam=exam,
+            student=student,
+            reason=payload.reason or "Admin manual paper regeneration",
+            admin=admin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "paper_id": paper.id,
+        "student_id": student.id,
+        "paper_version": paper.paper_version,
+        "status": paper.status,
+        "generated_at": paper.generated_at,
+    }
+
+
+@router.get("/exams/{exam_id}/allocations")
+def preview_exam_allocations(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Returns per-student dynamic allocation summary without exposing generated question lists."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+    rows = []
+    for a in assignments:
+        student = db.query(Student).filter(Student.id == a.student_id).first()
+        if not student:
+            continue
+        alloc_cnt = (
+            db.query(ExamQuestionAllocation)
+            .filter(
+                ExamQuestionAllocation.exam_id == exam.id,
+                ExamQuestionAllocation.student_id == student.id,
+            )
+            .count()
+        )
+        attempt = (
+            db.query(ExamAttempt)
+            .filter(ExamAttempt.exam_id == exam.id, ExamAttempt.student_id == student.id)
+            .order_by(ExamAttempt.attempt_number.desc())
+            .first()
+        )
+        ai_log = (
+            db.query(AIGenerationLog)
+            .filter(AIGenerationLog.exam_id == exam.id, AIGenerationLog.student_id == student.id)
+            .order_by(AIGenerationLog.created_at.desc())
+            .first()
+        )
+        code_rec = (
+            db.query(ExamAccessCode)
+            .filter(ExamAccessCode.exam_id == exam.id, ExamAccessCode.student_id == student.id)
+            .first()
+        )
+        rows.append({
+            "student_id": student.id,
+            "student_name": student.full_name,
+            "student_code": student.student_code,
+            "email": student.email,
+            "access_code_issued": bool(code_rec),
+            "access_code_used": bool(code_rec and code_rec.is_used),
+            "access_code_active": bool(code_rec and code_rec.is_active),
+            "access_code_locked": bool(code_rec and code_rec.locked_until and code_rec.locked_until > datetime.now(timezone.utc)),
+            "questions_generated": alloc_cnt,
+            "attempt_id": attempt.id if attempt else None,
+            "attempt_status": attempt.status if attempt else "not_started",
+            "warning_count": attempt.warning_count if attempt else 0,
+            "camera_status": attempt.camera_status if attempt else "unknown",
+            "face_status": attempt.face_status if attempt else "unknown",
+            "lighting_status": attempt.lighting_status if attempt else "unknown",
+            "fullscreen_active": attempt.fullscreen_active if attempt else False,
+            "flagged_for_review": attempt.flagged_for_review if attempt else False,
+            "last_activity_at": attempt.last_activity_at if attempt else None,
+            "ai_provider": ai_log.provider if ai_log else None,
+            "ai_status": ai_log.status if ai_log else "pending_start",
+            "ai_tokens_used": ai_log.total_tokens if ai_log else 0,
+        })
+
+    return {
+        "exam_id": exam.id,
+        "mode": "on_demand",
+        "total_assigned": len(rows),
+        "allocated_students": sum(1 for r in rows if r["questions_generated"] > 0),
+        "allocations": rows,
+    }
+
+
+@router.get("/exams/{exam_id}/assignments")
+def get_exam_assignments(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    return preview_exam_allocations(exam_id=exam_id, _admin=_admin, db=db)
+
+
+# --- Excel-Based Access Code Generation, View, Export & Instructions ---
+
+@router.post("/exams/{exam_id}/codes/generate")
+def generate_exam_codes_endpoint(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Idempotently generate unique access codes for all eligible students without sending email."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    summary = ensure_exam_access_codes(
+        db,
+        exam,
+        force_regenerate=False,
+        actor_id=admin.id,
+        actor_email=admin.email,
+    )
+    if summary["total_eligible"] == 0:
+        raise HTTPException(status_code=400, detail="Assign at least one eligible student before generating codes.")
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="codes_generated",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"newly_generated": summary["newly_generated"], "reused_existing": summary["reused_existing"]},
+    ))
+    db.commit()
+    return {
+        **summary,
+        "summary": get_exam_access_codes_summary(db, exam),
+    }
+
+
+@router.get("/exams/{exam_id}/codes")
+def list_exam_access_codes(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-only view of all student access codes & status summary for this exam."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return get_exam_access_codes_summary(db, exam)
+
+
+@router.get("/exams/{exam_id}/codes/excel")
+def download_student_codes_excel(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Download formatted BrightInfoTech_[ExamName]_Student_Codes.xlsx without regenerating codes."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    inst = db.query(InstituteSettings).first()
+    inst_name = inst.institute_name if inst else "BrightInfoTech"
+    try:
+        xlsx_bytes = build_student_codes_excel(
+            db,
+            exam,
+            institute_name=inst_name,
+            portal_url=get_settings().FRONTEND_URL,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="report_downloaded",
+        exam_id=exam.id,
+        target_type="exam_codes_excel",
+        target_id=exam.id,
+    ))
+    db.commit()
+
+    safe_name = sanitize_exam_filename(exam.title)
+    filename = f"BrightInfoTech_{safe_name}_Student_Codes.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/exams/{exam_id}/instructions-pdf")
+def download_student_instructions_pdf(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Download standalone student instructions PDF for sharing alongside the Excel codes sheet."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    inst = db.query(InstituteSettings).first()
+    inst_name = inst.institute_name if inst else "BrightInfoTech"
+    pdf_bytes = build_student_instructions_pdf(
+        exam,
+        institute_name=inst_name,
+        portal_url=get_settings().FRONTEND_URL,
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="report_downloaded",
+        exam_id=exam.id,
+        target_type="student_instructions_pdf",
+        target_id=exam.id,
+    ))
+    db.commit()
+    safe_name = sanitize_exam_filename(exam.title)
+    filename = f"BrightInfoTech_{safe_name}_Student_Instructions.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# --- Detailed Examination & AI Proctoring Reports + Evidence Review ---
+
+@router.get("/exams/{exam_id}/reports")
+def get_exam_full_reports(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    report_data = build_full_exam_report(db, exam)
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="proctoring_report_viewed",
+        exam_id=exam.id,
+        target_type="exam_report",
+        target_id=exam.id,
+    ))
+    db.commit()
+    return report_data
+
+
+@router.get("/exams/{exam_id}/reports/excel")
+def export_exam_full_report_excel(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    inst = db.query(InstituteSettings).first()
+    report_data = build_full_exam_report(db, exam)
+    xlsx_bytes = build_exam_report_excel(
+        report_data,
+        institute_name=inst.institute_name if inst else "BrightInfoTech",
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="report_downloaded",
+        exam_id=exam.id,
+        target_type="exam_report_excel",
+        target_id=exam.id,
+    ))
+    db.commit()
+    safe_name = sanitize_exam_filename(exam.title)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="BrightInfoTech_{safe_name}_Full_Report.xlsx"'},
+    )
+
+
+@router.get("/exams/{exam_id}/reports/pdf")
+def export_exam_full_report_pdf(
+    exam_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    inst = db.query(InstituteSettings).first()
+    report_data = build_full_exam_report(db, exam)
+    pdf_bytes = build_exam_summary_pdf(
+        report_data,
+        institute_name=inst.institute_name if inst else "BrightInfoTech",
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="report_downloaded",
+        exam_id=exam.id,
+        target_type="exam_report_pdf",
+        target_id=exam.id,
+    ))
+    db.commit()
+    safe_name = sanitize_exam_filename(exam.title)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="BrightInfoTech_{safe_name}_Summary_Report.pdf"'},
+    )
+
+
+@router.get("/exams/{exam_id}/students/{student_id}/report-pdf")
+def export_individual_student_report_pdf(
+    exam_id: str,
+    student_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    inst = db.query(InstituteSettings).first()
+    report_data = build_full_exam_report(db, exam)
+    stu_row = next((s for s in report_data["students"] if s["student_id"] == student_id), None)
+    if not stu_row:
+        raise HTTPException(status_code=404, detail="Student report not found for this exam.")
+    pdf_bytes = build_individual_student_report_pdf(
+        report_data,
+        stu_row,
+        institute_name=inst.institute_name if inst else "BrightInfoTech",
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="report_downloaded",
+        exam_id=exam.id,
+        target_type="student_proctoring_pdf",
+        target_id=student_id,
+    ))
+    db.commit()
+    safe_stu = sanitize_exam_filename(stu_row["registration_id"] or stu_row["student_name"])
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="BrightInfoTech_{safe_stu}_Report.pdf"'},
+    )
+
+
+@router.get("/exams/{exam_id}/attempts/{attempt_id}/evidence")
+def list_attempt_proctoring_evidence(
+    exam_id: str,
+    attempt_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(ProctoringEvidence)
+        .filter(ProctoringEvidence.exam_id == exam_id, ProctoringEvidence.attempt_id == attempt_id)
+        .order_by(ProctoringEvidence.captured_at.desc())
+        .limit(50)
+        .all()
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="proctoring_evidence_viewed",
+        exam_id=exam_id,
+        target_type="attempt",
+        target_id=attempt_id,
+    ))
+    db.commit()
+    return [
+        {
+            "id": r.id,
+            "event_type": r.event_type,
+            "image_data_url": r.image_data_url,
+            "captured_at": r.captured_at,
+            "expires_at": r.expires_at,
+        }
+        for r in rows
+    ]
+
+
+@router.delete("/exams/{exam_id}/evidence/purge")
+def purge_exam_evidence(
+    exam_id: str,
+    force_all: bool = Query(default=False),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    now_utc = datetime.now(timezone.utc)
+    q = db.query(ProctoringEvidence).filter(ProctoringEvidence.exam_id == exam_id)
+    if not force_all:
+        q = q.filter(ProctoringEvidence.expires_at <= now_utc)
+    deleted_cnt = q.delete()
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="evidence_purged",
+        exam_id=exam_id,
+        target_type="exam",
+        target_id=exam_id,
+        details={"deleted_count": deleted_cnt, "force_all": force_all},
+    ))
+    db.commit()
+    return {"deleted_count": deleted_cnt}
+
+
+# --- Access Code Revocation & Regeneration ---
+
+@router.post("/exams/{exam_id}/students/{student_id}/revoke-access")
+def revoke_student_exam_access(
+    exam_id: str,
+    student_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    now_utc = datetime.now(timezone.utc)
+    code_rec = (
+        db.query(ExamAccessCode)
+        .filter(ExamAccessCode.exam_id == exam_id, ExamAccessCode.student_id == student_id)
+        .first()
+    )
+    if code_rec:
+        code_rec.is_active = False
+        code_rec.revoked_at = now_utc
+
+    active_att = (
+        db.query(ExamAttempt)
+        .filter(
+            ExamAttempt.exam_id == exam_id,
+            ExamAttempt.student_id == student_id,
+            ExamAttempt.status == "in_progress",
+        )
+        .first()
+    )
+    if active_att:
+        active_att.status = "revoked"
+        active_att.submitted_at = now_utc
+
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="access_revoked",
+        exam_id=exam_id,
+        details={"student_id": student_id},
+    ))
+    db.commit()
+    return {"revoked": True, "exam_id": exam_id, "student_id": student_id}
+
+
+@router.post("/exams/{exam_id}/students/{student_id}/regenerate-code")
+def regenerate_student_exam_code(
+    exam_id: str,
+    student_id: str,
+    _payload: RegenerateCodeRequest = Body(default=RegenerateCodeRequest()),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return _issue_codes_and_send_for_exam(
+        db,
+        exam,
+        student_ids=[student_id],
+        force_regenerate=True,
+        actor_id=admin.id,
+        actor_email=admin.email,
+    )
+
+
+# --- Monitoring & Statistics ---
+
+@router.get("/exams/{exam_id}/monitoring")
+def get_exam_monitoring(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    warning_threshold = exam.warning_threshold if exam else 5
+    attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).all()
+    rows = []
+    for att in attempts:
+        student = db.query(Student).filter(Student.id == att.student_id).first()
+        events = (
+            db.query(ExamMonitoringEvent)
+            .filter(ExamMonitoringEvent.attempt_id == att.id)
+            .order_by(ExamMonitoringEvent.occurred_at.desc())
+            .all()
+        )
+        rows.append({
+            "attempt_id": att.id,
+            "student_id": att.student_id,
+            "student_name": student.full_name if student else "Unknown",
+            "student_code": student.student_code if student else "",
+            "status": att.status,
+            "camera_consent_given": att.camera_consent_given,
+            "camera_status": att.camera_status,
+            "face_status": att.face_status,
+            "lighting_status": att.lighting_status,
+            "fullscreen_active": att.fullscreen_active,
+            "last_activity_at": att.last_activity_at,
+            "warning_count": att.warning_count,
+            "warning_threshold": warning_threshold,
+            "flagged": bool(att.flagged_for_review or att.warning_count >= warning_threshold),
+            "started_at": att.started_at,
+            "expires_at": att.expires_at,
+            "submitted_at": att.submitted_at,
+            "events": [
+                {"event_type": ev.event_type, "details": ev.details, "occurred_at": ev.occurred_at}
+                for ev in events[:50]
+            ],
+        })
+    return {"exam_id": exam_id, "warning_threshold": warning_threshold, "attempts": rows}
+
+
+@router.get("/exams/{exam_id}/audit-export")
+def export_exam_audit_report(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Export comprehensive per-exam security, AI token, proctoring, and delivery audit trail."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    mon = get_exam_monitoring(exam_id=exam_id, _admin=_admin, db=db)
+    sec_logs = (
+        db.query(SecurityAuditLog)
+        .filter(SecurityAuditLog.exam_id == exam_id)
+        .order_by(SecurityAuditLog.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    ai_logs = (
+        db.query(AIGenerationLog)
+        .filter(AIGenerationLog.exam_id == exam_id)
+        .order_by(AIGenerationLog.created_at.desc())
+        .all()
+    )
+    return {
+        "exam_id": exam.id,
+        "exam_title": exam.title,
+        "exported_at": datetime.now(timezone.utc),
+        "monitoring": mon,
+        "security_events": [
+            {
+                "event_type": s.event_type,
+                "actor_role": s.actor_role,
+                "actor_identifier": s.actor_identifier,
+                "ip_address": s.ip_address,
+                "details": s.details,
+                "created_at": s.created_at,
+            }
+            for s in sec_logs
+        ],
+        "ai_generation": [
+            {
+                "student_id": a.student_id,
+                "provider": a.provider,
+                "model": a.model,
+                "status": a.status,
+                "question_count": a.question_count,
+                "from_pool_count": a.from_pool_count,
+                "total_tokens": a.total_tokens,
+                "estimated_cost_usd": a.estimated_cost_usd,
+                "duration_ms": a.duration_ms,
+                "created_at": a.created_at,
+            }
+            for a in ai_logs
+        ],
+    }
+
+
+@router.get("/exams/{exam_id}/statistics")
+def get_exam_statistics(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam_id).all()
+    total_assigned = len(assignments)
+    attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).all()
+    attempted_students = {a.student_id for a in attempts}
+    reports = db.query(ResultReport).filter(ResultReport.exam_id == exam_id).all()
+
+    passed_count = sum(1 for r in reports if r.passed)
+    failed_count = len(reports) - passed_count
+    avg_score = round(sum(r.obtained_marks for r in reports) / len(reports), 2) if reports else 0.0
+    avg_pct = round(sum(r.percentage for r in reports) / len(reports), 2) if reports else 0.0
+    highest_pct = round(max(r.percentage for r in reports), 2) if reports else 0.0
+    lowest_pct = round(min(r.percentage for r in reports), 2) if reports else 0.0
+    pass_rate = round((passed_count / len(reports)) * 100.0, 2) if reports else 0.0
+
+    # Aggregate topic & difficulty performance across submissions
+    topic_agg: Dict[str, Dict[str, float]] = {}
+    diff_agg: Dict[str, Dict[str, float]] = {}
+    for rep in reports:
+        t_items = (
+            rep.topic_breakdown
+            if isinstance(rep.topic_breakdown, list)
+            else [{"topic": k, **v} for k, v in (rep.topic_breakdown or {}).items()]
+        )
+        for td in t_items:
+            t_name = str(td.get("topic") or "General")
+            row = topic_agg.setdefault(t_name, {"earned": 0.0, "possible": 0.0})
+            row["earned"] += float(td.get("obtained", td.get("earned", 0.0)))
+            row["possible"] += float(td.get("total", td.get("possible", 0.0)))
+
+        d_items = (
+            rep.difficulty_breakdown
+            if isinstance(rep.difficulty_breakdown, list)
+            else [{"difficulty": k, **v} for k, v in (rep.difficulty_breakdown or {}).items()]
+        )
+        for dd in d_items:
+            d_name = str(dd.get("difficulty") or "medium")
+            row = diff_agg.setdefault(d_name, {"earned": 0.0, "possible": 0.0})
+            row["earned"] += float(dd.get("obtained", dd.get("earned", 0.0)))
+            row["possible"] += float(dd.get("total", dd.get("possible", 0.0)))
+
+    topic_summary = {
+        k: {
+            "earned": round(v["earned"], 2),
+            "possible": round(v["possible"], 2),
+            "percentage": round((v["earned"] / v["possible"]) * 100.0, 2) if v["possible"] > 0 else 0.0,
+        }
+        for k, v in topic_agg.items()
+    }
+    difficulty_summary = {
+        k: {
+            "earned": round(v["earned"], 2),
+            "possible": round(v["possible"], 2),
+            "percentage": round((v["earned"] / v["possible"]) * 100.0, 2) if v["possible"] > 0 else 0.0,
+        }
+        for k, v in diff_agg.items()
+    }
+
+    ai_logs = db.query(AIGenerationLog).filter(AIGenerationLog.exam_id == exam_id).all()
+    return {
+        "exam_id": exam.id,
+        "exam_title": exam.title,
+        "total_assigned": total_assigned,
+        "attempted_count": len(attempted_students),
+        "completed_count": len(reports),
+        "absent_count": max(0, total_assigned - len(attempted_students)),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "pass_percentage": pass_rate,
+        "average_score": avg_score,
+        "average_percentage": avg_pct,
+        "highest_percentage": highest_pct,
+        "lowest_percentage": lowest_pct,
+        "topic_summary": topic_summary,
+        "difficulty_summary": difficulty_summary,
+        "ai_generation": {
+            "total_calls": len(ai_logs),
+            "success_count": sum(1 for lg in ai_logs if lg.status == "success"),
+            "failure_count": sum(1 for lg in ai_logs if lg.status != "success"),
+            "fallback_count": sum(1 for lg in ai_logs if lg.used_fallback),
+        },
+    }
+
+
+# --- Results & Analytics ---
+
+def _query_filtered_result_rows(
+    db: Session,
+    *,
+    exam_id: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    search: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    query = db.query(ResultReport)
+    if exam_id:
+        query = query.filter(ResultReport.exam_id == exam_id)
+    if batch_id:
+        batch_sids = [
+            link.student_id
+            for link in db.query(BatchStudent).filter(BatchStudent.batch_id == batch_id).all()
+        ]
+        query = query.filter(ResultReport.student_id.in_(batch_sids)) if batch_sids else query.filter(False)
+
+    reports = query.order_by(ResultReport.generated_at.desc()).all()
+    exam_ids = {r.exam_id for r in reports}
+    cohort_by_exam: Dict[str, List[ResultReport]] = {}
+    if exam_ids:
+        for cr in db.query(ResultReport).filter(ResultReport.exam_id.in_(exam_ids)).all():
+            cohort_by_exam.setdefault(cr.exam_id, []).append(cr)
+
+    items = []
+    for r in reports:
+        student = db.query(Student).filter(Student.id == r.student_id).first()
+        exam = db.query(Exam).filter(Exam.id == r.exam_id).first()
+        if search:
+            s_lower = search.lower()
+            hay = f"{student.full_name if student else ''} {student.student_code if student else ''} {exam.title if exam else ''}".lower()
+            if s_lower not in hay:
+                continue
+        items.append(
+            build_detailed_result_payload(
+                db,
+                r,
+                exam,
+                student,
+                exam_reports=cohort_by_exam.get(r.exam_id, []),
+                include_question_review=True,
+            )
+        )
+    return items
+
+
+@router.get("/results")
+def list_admin_results(
+    exam_id: Optional[str] = Query(default=None),
+    batch_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    return _query_filtered_result_rows(db, exam_id=exam_id, batch_id=batch_id, search=search)
+
+
+@router.get("/results/export-excel")
+def export_admin_results_excel(
+    exam_id: Optional[str] = Query(default=None),
+    batch_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    rows = _query_filtered_result_rows(db, exam_id=exam_id, batch_id=batch_id, search=search)
+    xlsx_bytes = build_results_excel(rows)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="BrightInfoTech_Results.xlsx"'},
+    )
+
+
+@router.post("/exams/{exam_id}/release-results")
+def release_exam_results(
+    exam_id: str,
+    released: bool = Query(default=True),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    exam.results_released = released
+    evaluated_count = db.query(ResultReport).filter(ResultReport.exam_id == exam.id).count()
+    db.add(
+        SecurityAuditLog(
+            actor_role="admin",
+            actor_id=admin.id,
+            actor_identifier=admin.email,
+            event_type="results_released" if released else "results_unpublished",
+            exam_id=exam.id,
+            target_type="exam",
+            target_id=exam.id,
+            details={"results_released": released, "evaluated_reports": evaluated_count},
+        )
+    )
+    db.commit()
+    return {
+        "exam_id": exam.id,
+        "results_released": exam.results_released,
+        "evaluated_reports": evaluated_count,
+    }
+
+
+@router.get("/results/{attempt_id}/pdf")
+def download_admin_result_pdf(
+    attempt_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    report = db.query(ResultReport).filter(ResultReport.attempt_id == attempt_id).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Result report not found.")
+    exam = db.query(Exam).filter(Exam.id == report.exam_id).first()
+    student = db.query(Student).filter(Student.id == report.student_id).first()
+    inst = db.query(InstituteSettings).first()
+    pdf_bytes = build_result_pdf(report, exam, student, institute_name=inst.institute_name if inst else "BrightInfoTech")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="result_{student.student_code}_{exam.id[:8]}.pdf"'},
+    )
