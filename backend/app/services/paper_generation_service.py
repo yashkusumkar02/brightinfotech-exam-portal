@@ -1006,6 +1006,15 @@ def generate_and_prepare_exam_papers(
                 except BatchParseError as exc:
                     err_msg = str(exc)
                     last_error_msg = f"{prov_name}: Parse failure ({err_msg})"
+                    err_usage = getattr(exc, "usage", None) or {}
+                    p_tok = int(err_usage.get("prompt_tokens", 0) or 0)
+                    c_tok = int(err_usage.get("completion_tokens", 0) or 0)
+                    t_tok = p_tok + c_tok
+                    cost = _estimate_cost_usd(prov_name, prov_model, p_tok, c_tok) if t_tok > 0 else 0.0
+                    prompt_tok_total += p_tok
+                    comp_tok_total += c_tok
+                    cost_total += cost
+                    last_provider_used = f"{prov_name}:{prov_model}"
                     validation_retries_on_provider += 1
                     will_retry_same_provider = validation_retries_on_provider < 3
                     max_batch_cap = max(1, max_batch_cap // 2)
@@ -1028,6 +1037,10 @@ def generate_and_prepare_exam_papers(
                             rejected_count=req_sz,
                             saved_count=0,
                             questions_count=0,
+                            prompt_tokens=p_tok,
+                            completion_tokens=c_tok,
+                            total_tokens=t_tok,
+                            estimated_cost_usd=cost,
                             message=f"[API_SUCCESS -> PARSE_FAILED] {err_msg}"[:500],
                         )
                     )

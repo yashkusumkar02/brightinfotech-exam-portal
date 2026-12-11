@@ -463,6 +463,10 @@ def _build_user_prompt(
 class BatchParseError(ValueError):
     """Raised when an AI provider returned HTTP 200 but malformed/unparseable JSON payload."""
 
+    def __init__(self, message: str, usage: Dict[str, int] | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage or {}
+
 
 class BatchValidationError(ValueError):
     """Raised when parsed AI questions failed schema, syllabus, or sandbox validation."""
@@ -471,18 +475,85 @@ class BatchValidationError(ValueError):
         self.metrics = metrics or {}
 
 
+def _iter_json_candidates(text: str) -> List[Any]:
+    """Decode one or more JSON objects/arrays cleanly while ignoring trailing prose ('Extra data')."""
+    decoder = json.JSONDecoder()
+    decoded: List[Any] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        brace_pos = text.find("{", idx)
+        bracket_pos = text.find("[", idx)
+        starts = [p for p in (brace_pos, bracket_pos) if p != -1]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            obj, end_idx = decoder.raw_decode(text, start)
+            decoded.append(obj)
+            idx = end_idx
+        except json.JSONDecodeError:
+            idx = start + 1
+    return decoded
+
+
 def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", cleaned)
-        if match:
-            return json.loads(match.group(0))
-        raise
+    """Extract JSON payload robustly even with <think> tags, markdown fences, or Extra data after JSON."""
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_text or "", flags=re.IGNORECASE).strip()
+
+    # Collect fenced code block contents first if present anywhere in the response
+    fenced_blocks = [m.strip() for m in re.findall(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE) if m.strip()]
+    strip_edges = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    strip_edges = re.sub(r"\s*```$", "", strip_edges).strip()
+
+    candidates_to_scan: List[str] = []
+    if fenced_blocks:
+        candidates_to_scan.append("\n".join(fenced_blocks))
+    if strip_edges and strip_edges not in candidates_to_scan:
+        candidates_to_scan.append(strip_edges)
+
+    # Fast path for clean single JSON payload
+    for candidate in candidates_to_scan:
+        try:
+            direct = json.loads(candidate)
+            if isinstance(direct, dict):
+                return direct
+            if isinstance(direct, list):
+                return {"questions": [x for x in direct if isinstance(x, dict)]}
+        except json.JSONDecodeError:
+            pass
+
+    # Fallback: raw_decode scan handles trailing commentary / Extra data and concatenated JSON chunks
+    for candidate in candidates_to_scan:
+        decoded_items = _iter_json_candidates(candidate)
+        if not decoded_items:
+            continue
+
+        merged_questions: List[Any] = []
+        first_dict: Dict[str, Any] | None = None
+        for item in decoded_items:
+            if isinstance(item, dict):
+                if first_dict is None:
+                    first_dict = item
+                q_list = item.get("questions")
+                if isinstance(q_list, list):
+                    merged_questions.extend(q_list)
+                elif "question_text" in item and "questions" not in item:
+                    merged_questions.append(item)
+            elif isinstance(item, list):
+                dict_elems = [x for x in item if isinstance(x, dict)]
+                if dict_elems:
+                    merged_questions.extend(dict_elems)
+
+        if merged_questions:
+            base = dict(first_dict) if isinstance(first_dict, dict) else {}
+            base["questions"] = merged_questions
+            return base
+        if first_dict is not None:
+            return first_dict
+
+    # Preserve genuine JSONDecodeError diagnostics when no valid JSON exists anywhere
+    return json.loads(strip_edges or cleaned)
 
 
 def _extract_responses_text(data: Dict[str, Any]) -> str:
@@ -672,19 +743,28 @@ def _call_llm_provider(
         def _invoke_chat() -> str:
             with httpx.Client(timeout=60) as client:
                 resp = client.post(url, json=payload, headers=headers)
+                err_body = (getattr(resp, "text", "") or "").lower()
                 if (
                     getattr(resp, "status_code", 200) == 400
-                    and provider == "groq"
+                    and provider in ("groq", "openrouter", "openai_compatible")
                     and "response_format" in payload
-                    and "json_validate_failed" in (getattr(resp, "text", "") or "")
+                    and ("json_validate_failed" in err_body or "response_format" in err_body)
                 ):
                     fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
                     resp = client.post(url, json=fallback_payload, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
             msg = data["choices"][0]["message"]
-            content = (msg.get("content") or "").strip()
-            if not content and not json_mode and isinstance(msg.get("reasoning"), str):
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                content = "\n".join(
+                    str(part.get("text") or "")
+                    for part in raw_content
+                    if isinstance(part, dict)
+                ).strip()
+            else:
+                content = str(raw_content or "").strip()
+            if not content and isinstance(msg.get("reasoning"), str):
                 content = msg["reasoning"].strip()
             return content
 
@@ -1329,7 +1409,7 @@ def generate_questions_from_syllabus(
         api_key_override=api_key_override,
         model_override=model_override,
         base_url_override=base_url_override,
-        max_tokens=3072,
+        max_tokens=4096,
     )
     p_tok = _estimate_tokens(sys_prompt) + _estimate_tokens(usr_prompt)
     c_tok = _estimate_tokens(raw_text)
@@ -1341,7 +1421,10 @@ def generate_questions_from_syllabus(
     try:
         parsed_json = _extract_json_payload(raw_text)
     except json.JSONDecodeError as exc:
-        raise BatchParseError(f"Malformed JSON returned by {provider_override or 'AI provider'}: {exc.msg}") from exc
+        raise BatchParseError(
+            f"Malformed JSON returned by {provider_override or 'AI provider'}: {exc.msg}",
+            usage=usage,
+        ) from exc
 
     validated, val_stats = validate_generated_questions(
         parsed_json,

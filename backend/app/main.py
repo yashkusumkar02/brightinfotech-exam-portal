@@ -1,6 +1,7 @@
 """Main FastAPI entrypoint for BrightInfoTech Python Examination Portal."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import logging
 
 import anyio
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse
 from app.api import admin_exams, admin_management, admin_questions, auth, student_exam
 from app.core.config import get_settings
 from app.core.database import SessionLocal, init_db
-from app.models.models import Admin, InstituteSettings
+from app.models.models import Admin, ExamGenerationJob, ExamGenerationLog, InstituteSettings, QuestionBank
 from app.security.auth import hash_password
 from app.services.ai_provider_manager import ensure_default_ai_providers
 
@@ -44,6 +45,36 @@ def bootstrap_initial_data() -> None:
                     )
                 )
                 db.commit()
+
+        # Recover any generation jobs left in 'running' state by a previous crashed/restarted worker
+        stale_jobs = db.query(ExamGenerationJob).filter(ExamGenerationJob.status == "running").all()
+        now_utc = datetime.now(timezone.utc)
+        for job in stale_jobs:
+            last_ts = job.updated_at or job.started_at or job.created_at
+            if last_ts is not None:
+                if last_ts.tzinfo is None:
+                    last_ts = last_ts.replace(tzinfo=timezone.utc)
+                if (now_utc - last_ts).total_seconds() < 120:
+                    continue
+            valid_cnt = (
+                db.query(QuestionBank)
+                .filter(
+                    QuestionBank.exam_id == job.exam_id,
+                    QuestionBank.question_bank_version == job.question_bank_version,
+                    QuestionBank.is_approved.is_(True),
+                    QuestionBank.validation_status == "valid",
+                )
+                .count()
+            )
+            job.status = "partial_failed" if valid_cnt > 0 else "failed"
+            job.completed_at = now_utc
+            if not job.error_message:
+                job.error_message = (
+                    "Previous generation worker was interrupted by server restart. "
+                    "Click 'Generate Missing Questions' to resume."
+                )
+        if stale_jobs:
+            db.commit()
     finally:
         db.close()
 

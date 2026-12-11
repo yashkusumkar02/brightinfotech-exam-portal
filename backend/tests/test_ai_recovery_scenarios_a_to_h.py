@@ -2,7 +2,7 @@
 Multi-Layer Duplicate Detection, Parse/Validation Telemetry, Provider Failover, and DB Paper Assembly.
 """
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import sys
@@ -17,13 +17,15 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from app.ai.question_generator import (
     AIProviderError,
+    BatchParseError,
+    _extract_json_payload,
     classify_duplicate,
     compute_question_fingerprint,
     compute_structural_signature,
 )
 from app.core.database import SessionLocal
 from app.main import app
-from app.models.models import Exam, ExamGenerationLog, QuestionBank, StudentExamPaper
+from app.models.models import Exam, ExamGenerationJob, ExamGenerationLog, QuestionBank, StudentExamPaper
 
 client = TestClient(app)
 
@@ -568,3 +570,146 @@ def test_scenario_f_interrupted_at_29_valid_resumes_from_29(monkeypatch):
     bank_ids = {b["id"] for b in client.get(f"/api/v1/admin/exams/{ex_id}/question-bank", headers=admin_hdrs).json()}
     assert set(saved_29).issubset(bank_ids)
     assert len(bank_ids) == 35
+
+
+def test_extract_json_payload_handles_extra_data_multi_objects_and_think_tags():
+    import pytest
+
+    q1 = _make_mcq(1)
+    q2 = _make_mcq(2)
+
+    # 1. Valid JSON object followed by trailing prose containing curly braces (classic 'Extra data' failure)
+    trailing_extra = json.dumps({"questions": [q1]}) + "\n\nNote: Use {0} placeholder formatting where needed."
+    parsed1 = _extract_json_payload(trailing_extra)
+    assert len(parsed1["questions"]) == 1
+    assert parsed1["questions"][0]["question_text"] == q1["question_text"]
+
+    # 2. Two concatenated JSON objects in one response
+    concat_objs = json.dumps({"questions": [q1]}) + "\n" + json.dumps({"questions": [q2]})
+    parsed2 = _extract_json_payload(concat_objs)
+    assert len(parsed2["questions"]) == 2
+
+    # 3. <think>...</think> reasoning preamble + multiple fenced JSON blocks + trailing explanation
+    fenced_multi = (
+        "<think>Let me craft two distinct questions.</think>\n"
+        "Here are the requested questions:\n"
+        "```json\n"
+        + json.dumps({"questions": [q1]})
+        + "\n```\n"
+        "```json\n"
+        + json.dumps({"questions": [q2]})
+        + "\n```\nExtra trailing commentary {done}."
+    )
+    parsed3 = _extract_json_payload(fenced_multi)
+    assert len(parsed3["questions"]) == 2
+
+    # 4. Raw JSON array fallback
+    raw_list = "Intro line\n" + json.dumps([q1, q2]) + "\nTrailing summary"
+    parsed4 = _extract_json_payload(raw_list)
+    assert len(parsed4["questions"]) == 2
+
+    # 5. Genuinely truncated/unclosed JSON must still raise JSONDecodeError -> BatchParseError
+    with pytest.raises(json.JSONDecodeError):
+        _extract_json_payload("{malformed json without closing braces...")
+
+
+def test_openrouter_extra_data_and_stale_running_job_recovery(monkeypatch):
+    admin_hdrs = _admin_headers()
+    batch = client.post(
+        "/api/v1/admin/batches",
+        headers=admin_hdrs,
+        json={"name": "OpenRouter ExtraData Batch", "course_name": "Python Programming"},
+    ).json()
+    client.post(
+        "/api/v1/admin/students",
+        headers=admin_hdrs,
+        json={
+            "full_name": "OpenRouter Student",
+            "username": "or_stu_1",
+            "email": "or1@brightinfotech.example",
+            "password": "PassOr!123",
+            "batch_ids": [batch["id"]],
+        },
+    )
+    ex_id = client.post(
+        "/api/v1/admin/exams",
+        headers=admin_hdrs,
+        json={
+            "title": "OpenRouter Extra Data Exam",
+            "course_name": "Python Programming",
+            "batch_id": batch["id"],
+            "syllabus_topics": ["Variables", "Loops", "Functions"],
+            "exam_date": str(date.today()),
+            "start_time": "00:01:00",
+            "end_time": "23:59:00",
+            "duration_minutes": 45,
+            "total_marks": 8,
+            "passing_percentage": 40,
+            "mcq_count": 4,
+            "output_count": 0,
+            "coding_count": 0,
+            "easy_count": 1,
+            "medium_count": 2,
+            "hard_count": 1,
+            "difficulty": "mixed",
+            "paper_reserve_ratio": 1.0,
+        },
+    ).json()["id"]
+
+    for p in ("gemini", "openrouter", "ollama", "openai", "grok", "anthropic", "openai_compatible"):
+        client.put(f"/api/v1/admin/ai-providers/{p}", headers=admin_hdrs, json={"is_enabled": False})
+    client.put(
+        "/api/v1/admin/ai-providers/openrouter",
+        headers=admin_hdrs,
+        json={"is_enabled": True, "role": "primary", "model_name": "google/gemini-3.5-flash-lite", "api_key": "sk-or-v1-TestExtraData123"},
+    )
+
+    call_cnt = {"n": 0}
+
+    def _mock_openrouter_extra_data(_sys, _usr, provider_override=None, **_kw):
+        call_cnt["n"] += 1
+        assert provider_override == "openrouter"
+        # Round 1: unparseable garbage -> must log non-zero tokens!
+        if call_cnt["n"] == 1:
+            return "{unclosed json"
+        # Round 2: valid JSON with Extra data trailing commentary + second JSON chunk
+        return (
+            json.dumps({"questions": [_make_mcq(1), _make_mcq(2)]})
+            + "\nExtra text {note}\n"
+            + json.dumps({"questions": [_make_mcq(3), _make_mcq(4)]})
+        )
+
+    monkeypatch.setattr("app.ai.question_generator._call_llm_provider", _mock_openrouter_extra_data)
+    res = client.post(
+        f"/api/v1/admin/exams/{ex_id}/generate-papers",
+        headers=admin_hdrs,
+        json={"provider": "openrouter", "model": "google/gemini-3.5-flash-lite", "background": False, "reserve_ratio": 1.0},
+    )
+    assert res.status_code == 200, res.text
+    rj = res.json()
+    assert rj["papers_ready"] is True
+    assert rj["readiness"]["total_validated"] == 4
+    assert rj["total_tokens"] > 0
+
+    logs = client.get(f"/api/v1/admin/exams/{ex_id}/generation-logs", headers=admin_hdrs).json()
+    parse_log = next(lg for lg in logs if "PARSE_FAILED" in (lg.get("message") or ""))
+    assert parse_log["total_tokens"] > 0
+
+    # Verify stale 'running' job auto-recovers in generation-status (so Render restarts don't freeze UI)
+    db = SessionLocal()
+    try:
+        stale_job = ExamGenerationJob(
+            exam_id=ex_id,
+            status="running",
+            question_bank_version=1,
+            started_at=datetime.now(timezone.utc) - timedelta(minutes=15),
+            updated_at=datetime.now(timezone.utc) - timedelta(minutes=15),
+        )
+        db.add(stale_job)
+        db.commit()
+    finally:
+        db.close()
+
+    st = client.get(f"/api/v1/admin/exams/{ex_id}/generation-status", headers=admin_hdrs).json()
+    assert st["status"] in ("partial_failed", "failed")
+    assert "stopped before completion" in (st.get("error_message") or "").lower()

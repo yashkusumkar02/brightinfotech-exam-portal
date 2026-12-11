@@ -1221,6 +1221,33 @@ def get_exam_generation_status(
     )
 
     if latest_job:
+        if latest_job.status == "running":
+            last_log = (
+                db.query(ExamGenerationLog)
+                .filter(ExamGenerationLog.job_id == latest_job.id)
+                .order_by(ExamGenerationLog.created_at.desc())
+                .first()
+            )
+            last_activity = (
+                (last_log.created_at if last_log else None)
+                or latest_job.updated_at
+                or latest_job.started_at
+                or latest_job.created_at
+            )
+            if last_activity is not None:
+                if last_activity.tzinfo is None:
+                    last_activity = last_activity.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - last_activity).total_seconds() > 480:
+                    latest_job.status = "partial_failed" if valid_bank_cnt > 0 else "failed"
+                    latest_job.completed_at = datetime.now(timezone.utc)
+                    if not latest_job.error_message:
+                        latest_job.error_message = (
+                            "Generation worker stopped before completion (server restart or timeout). "
+                            "Click 'Generate Missing Questions' to resume."
+                        )
+                    db.commit()
+                    db.refresh(latest_job)
+
         out = _serialize_generation_job(latest_job, exam)
         if not out["failed_students"] and missing_list and latest_job.status != "running":
             out["failed_students"] = missing_list
