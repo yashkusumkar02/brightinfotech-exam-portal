@@ -66,8 +66,8 @@ def create_question(
     db: Session = Depends(get_db),
 ):
     q = QuestionBank(
-        course_name=payload.course_name,
-        topic=payload.topic.strip(),
+        course_name=(payload.course_name or "Python Programming").strip()[:150],
+        topic=payload.topic.strip()[:150],
         difficulty=payload.difficulty,
         question_type=payload.question_type,
         question_text=payload.question_text,
@@ -138,8 +138,8 @@ def import_questions_json(
     created_ids = []
     for item in questions:
         q = QuestionBank(
-            course_name=item.course_name,
-            topic=item.topic.strip(),
+            course_name=(item.course_name or "Python Programming").strip()[:150],
+            topic=item.topic.strip()[:150],
             difficulty=item.difficulty,
             question_type=item.question_type,
             question_text=item.question_text,
@@ -304,8 +304,8 @@ def ai_approve_and_save(
     saved: List[QuestionBank] = []
     for item in payload.questions:
         q = QuestionBank(
-            course_name=item.course_name,
-            topic=item.topic.strip(),
+            course_name=(item.course_name or "Python Programming").strip()[:150],
+            topic=item.topic.strip()[:150],
             difficulty=item.difficulty,
             question_type=item.question_type,
             question_text=item.question_text,

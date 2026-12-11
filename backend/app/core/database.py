@@ -292,3 +292,18 @@ def init_db() -> None:
             "saved_count": "ALTER TABLE exam_generation_logs ADD COLUMN saved_count INTEGER NOT NULL DEFAULT 0",
         },
     )
+    if engine.dialect.name != "sqlite":
+        pg_widen_stmts = (
+            "ALTER TABLE question_bank ALTER COLUMN course_name TYPE VARCHAR(500)",
+            "ALTER TABLE question_bank ALTER COLUMN topic TYPE VARCHAR(500)",
+            "ALTER TABLE question_bank ALTER COLUMN generated_by_provider TYPE VARCHAR(150)",
+            "ALTER TABLE exam_generation_jobs ALTER COLUMN provider_used TYPE VARCHAR(150)",
+            "ALTER TABLE student_exam_papers ALTER COLUMN provider_used TYPE VARCHAR(150)",
+            "ALTER TABLE ai_generation_logs ALTER COLUMN model TYPE VARCHAR(150)",
+        )
+        with engine.begin() as conn:
+            for stmt in pg_widen_stmts:
+                try:
+                    conn.execute(text(stmt))
+                except Exception:  # noqa: BLE001
+                    pass

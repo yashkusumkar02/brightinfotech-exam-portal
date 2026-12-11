@@ -735,3 +735,86 @@ def test_openrouter_extra_data_and_stale_running_job_recovery(monkeypatch):
     assert reset_res.json()["reset_count"] >= 1
     st_after = client.get(f"/api/v1/admin/exams/{ex_id}/generation-status", headers=admin_hdrs).json()
     assert st_after["status"] in ("partial_failed", "failed")
+
+
+def test_long_topic_and_course_name_are_bounded_for_postgres_varchar(monkeypatch):
+    admin_hdrs = _admin_headers()
+    batch = client.post(
+        "/api/v1/admin/batches",
+        headers=admin_hdrs,
+        json={"name": "Long Topic Batch", "course_name": "Python Programming"},
+    ).json()
+    client.post(
+        "/api/v1/admin/students",
+        headers=admin_hdrs,
+        json={
+            "full_name": "Long Topic Student",
+            "username": "long_topic_1",
+            "email": "longtopic1@brightinfotech.example",
+            "password": "PassLong!123",
+            "batch_ids": [batch["id"]],
+        },
+    )
+    long_topic = "Variables Data Types Conditional Statements For Loops While Loops Lists Tuples Sets Dictionaries Functions " * 3
+    ex_id = client.post(
+        "/api/v1/admin/exams",
+        headers=admin_hdrs,
+        json={
+            "title": "Long Topic Postgres Safety Exam",
+            "course_name": "Python Programming",
+            "batch_id": batch["id"],
+            "syllabus_topics": [long_topic],
+            "exam_date": str(date.today()),
+            "start_time": "00:01:00",
+            "end_time": "23:59:00",
+            "duration_minutes": 45,
+            "total_marks": 4,
+            "passing_percentage": 40,
+            "mcq_count": 2,
+            "output_count": 0,
+            "coding_count": 0,
+            "easy_count": 1,
+            "medium_count": 1,
+            "hard_count": 0,
+            "difficulty": "mixed",
+            "paper_reserve_ratio": 1.0,
+        },
+    ).json()["id"]
+
+    for p in ("gemini", "openrouter", "ollama", "openai", "grok", "anthropic", "openai_compatible"):
+        client.put(f"/api/v1/admin/ai-providers/{p}", headers=admin_hdrs, json={"is_enabled": False})
+    client.put(
+        "/api/v1/admin/ai-providers/openrouter",
+        headers=admin_hdrs,
+        json={"is_enabled": True, "role": "primary", "model_name": "openai/gpt-4o-mini", "api_key": "sk-or-v1-LongTopicKey"},
+    )
+
+    q1 = _make_mcq(1)
+    q2 = _make_mcq(2)
+    q1["topic"] = long_topic
+    q1["course_name"] = "Python Course " * 20
+    q2["topic"] = long_topic
+    q2["course_name"] = "Python Course " * 20
+
+    monkeypatch.setattr(
+        "app.ai.question_generator._call_llm_provider",
+        lambda *_a, **_kw: json.dumps({"questions": [q1, q2]}),
+    )
+    res = client.post(
+        f"/api/v1/admin/exams/{ex_id}/generate-papers",
+        headers=admin_hdrs,
+        json={"background": False, "reserve_ratio": 1.0},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["papers_ready"] is True
+
+    db = SessionLocal()
+    try:
+        bank_rows = db.query(QuestionBank).filter(QuestionBank.exam_id == ex_id).all()
+        assert len(bank_rows) == 2
+        for row in bank_rows:
+            assert len(row.topic) <= 150
+            assert len(row.course_name) <= 150
+            assert len(row.generated_by_provider or "") <= 150
+    finally:
+        db.close()

@@ -1032,7 +1032,14 @@ def _normalize_ai_question_dict(item: Dict[str, Any]) -> Dict[str, Any]:
         "multiselect": "multiple_select",
     }
     qtype = type_aliases.get(qtype, qtype)
-    q_data["question_type"] = qtype
+    q_data["question_type"] = qtype[:30]
+
+    for str_col, max_len in (("course_name", 150), ("topic", 150)):
+        raw_str = q_data.get(str_col)
+        if raw_str is not None:
+            collapsed = re.sub(r"\s+", " ", str(raw_str)).strip()
+            if collapsed:
+                q_data[str_col] = collapsed[:max_len]
 
     diff = str(q_data.get("difficulty") or "medium").strip().lower()
     if diff in ("easy", "medium", "hard"):

@@ -831,7 +831,7 @@ def generate_and_prepare_exam_papers(
                     prompt_tok_total += p_tok
                     comp_tok_total += c_tok
                     cost_total += cost
-                    last_provider_used = f"{prov_name}:{prov_model}"
+                    last_provider_used = f"{prov_name}:{prov_model}"[:150]
                     record_provider_health(db, prov_name, ok=True, api_key=prov_cfg["api_key"])
 
                     metrics = res.get("metrics") or {}
@@ -870,18 +870,20 @@ def generate_and_prepare_exam_papers(
                             dup_in_chunk += 1
                             continue
                         fp = compute_question_fingerprint(item["question_text"], item.get("code_snippet"))
-                        q_diff = item.get("difficulty") or "medium"
+                        q_diff = (item.get("difficulty") or "medium").strip()[:20]
+                        raw_course = (item.get("course_name") or exam.course_name or "Python Programming").strip()
+                        raw_topic = (item.get("topic") or (allowed_topics[0] if allowed_topics else exam.course_name) or "Python Fundamentals").strip()
                         qb_row = QuestionBank(
                             exam_id=exam.id,
                             exam_generation_job_id=job.id,
                             question_bank_version=bank_version,
-                            question_fingerprint=fp,
-                            structural_fingerprint=sfp,
-                            generated_by_provider=f"{prov_name}:{prov_model}",
-                            course_name=item.get("course_name") or exam.course_name,
-                            topic=item.get("topic") or (allowed_topics[0] if allowed_topics else exam.course_name),
+                            question_fingerprint=fp[:128] if fp else None,
+                            structural_fingerprint=sfp[:128] if sfp else None,
+                            generated_by_provider=f"{prov_name}:{prov_model}"[:150],
+                            course_name=raw_course[:150],
+                            topic=raw_topic[:150],
                             difficulty=q_diff,
-                            question_type=qt,
+                            question_type=qt[:30],
                             question_text=item["question_text"],
                             code_snippet=item.get("code_snippet"),
                             marks=float(item.get("marks") or 2.0),
@@ -943,8 +945,8 @@ def generate_and_prepare_exam_papers(
                     db.add(
                         AIGenerationLog(
                             exam_id=exam.id,
-                            provider=prov_name,
-                            model=prov_model,
+                            provider=prov_name[:50],
+                            model=prov_model[:150],
                             used_fallback=(provider_idx > 0),
                             status=log_status,
                             question_count=saved_in_chunk,
@@ -959,8 +961,8 @@ def generate_and_prepare_exam_papers(
                         ExamGenerationLog(
                             job_id=job.id,
                             exam_id=exam.id,
-                            provider=prov_name,
-                            model=prov_model,
+                            provider=prov_name[:50],
+                            model=prov_model[:150],
                             stage="question_bank",
                             status=log_status,
                             batch_status=batch_status_code,
@@ -1017,7 +1019,7 @@ def generate_and_prepare_exam_papers(
                     prompt_tok_total += p_tok
                     comp_tok_total += c_tok
                     cost_total += cost
-                    last_provider_used = f"{prov_name}:{prov_model}"
+                    last_provider_used = f"{prov_name}:{prov_model}"[:150]
                     validation_retries_on_provider += 1
                     will_retry_same_provider = validation_retries_on_provider < 3
                     max_batch_cap = max(1, max_batch_cap // 2)
