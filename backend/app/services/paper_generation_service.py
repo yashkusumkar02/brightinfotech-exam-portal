@@ -674,7 +674,7 @@ def generate_and_prepare_exam_papers(
                 return job
 
             provider_idx = 0
-            max_batch_cap = 8
+            max_batch_cap = 5
 
             def _pick_round_counts(rem_map: Dict[str, int], *, boost_buffer: bool, batch_cap: int) -> Tuple[Dict[str, int], Dict[str, int], str]:
                 non_zero = [qt for qt, cnt in rem_map.items() if cnt > 0]
@@ -682,10 +682,11 @@ def generate_and_prepare_exam_papers(
                     # Target the category with remaining shortfall individually for higher accuracy
                     target_qt = max(non_zero, key=lambda qt: rem_map[qt])
                     needed_qt = rem_map[target_qt]
-                    base = {qt: (min(batch_cap, needed_qt) if qt == target_qt else 0) for qt in rem_map}
+                    eff_cap = min(batch_cap, 3) if target_qt == "coding" else batch_cap
+                    base = {qt: (min(eff_cap, needed_qt) if qt == target_qt else 0) for qt in rem_map}
                     req = dict(base)
-                    if boost_buffer and req[target_qt] < batch_cap:
-                        req[target_qt] = min(batch_cap, req[target_qt] + 1)
+                    if boost_buffer and req[target_qt] < eff_cap:
+                        req[target_qt] = min(eff_cap, req[target_qt] + 1)
                     return base, req, target_qt
 
                 base = _slice_chunk_counts(rem_map, max_total=batch_cap)
@@ -806,6 +807,8 @@ def generate_and_prepare_exam_papers(
                 )
 
                 try:
+                    # Release any open DB transaction before blocking on external AI HTTP I/O
+                    db.commit()
                     t0 = time.monotonic()
                     res = generate_questions_from_syllabus(
                         sub_req,

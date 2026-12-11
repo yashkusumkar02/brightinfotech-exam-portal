@@ -669,6 +669,20 @@ export const AdminExamsPage: React.FC = () => {
     }
   };
 
+  const handleResetStuckJob = async () => {
+    if (!viewExam) return;
+    setTriggeringGen(true);
+    try {
+      await apiRequest(`/admin/exams/${viewExam.id}/reset-generation-job`, { method: 'POST' });
+      showToast('Generation job unlocked. You can now retry or start a new batch.', 'info');
+      await fetchWorkspaceSection(viewExam, 'progress');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to reset generation job', 'error');
+    } finally {
+      setTriggeringGen(false);
+    }
+  };
+
   const handleRegenerateBankQuestion = async (questionId: string) => {
     if (!viewExam) return;
     setRegeneratingQId(questionId);
@@ -1947,6 +1961,17 @@ export const AdminExamsPage: React.FC = () => {
                     >
                       <RefreshCw className="w-3.5 h-3.5" /> Fresh Regenerate All
                     </button>
+                    {genStatus?.status === 'running' && (
+                      <button
+                        type="button"
+                        disabled={triggeringGen}
+                        onClick={handleResetStuckJob}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 px-3 py-2 text-xs font-semibold disabled:opacity-50"
+                        title="Unlock generation controls if the worker stopped or timed out"
+                      >
+                        Stop / Unlock Job
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -2090,7 +2115,14 @@ export const AdminExamsPage: React.FC = () => {
                 )}
 
                 <div className="space-y-2">
-                  <div className="text-xs font-bold text-slate-600 dark:text-slate-300">Generation Logs</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-slate-600 dark:text-slate-300">Generation Logs</div>
+                    {genStatus?.status === 'running' && (
+                      <span className="text-[11px] text-indigo-600 dark:text-indigo-400 animate-pulse">
+                        Calling AI provider & validating batch (updates every 2s)...
+                      </span>
+                    )}
+                  </div>
                   {genLogs.length === 0 ? (
                     <p className="text-xs text-slate-400">No generation logs recorded yet.</p>
                   ) : (

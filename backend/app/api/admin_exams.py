@@ -968,11 +968,25 @@ def _run_generation_job_thread(
             existing_job_id=job_id,
         )
     except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         job = db.query(ExamGenerationJob).filter(ExamGenerationJob.id == job_id).first()
         if job:
             job.status = "failed"
             job.error_message = str(exc)[:500]
             job.completed_at = datetime.now(timezone.utc)
+            db.add(
+                ExamGenerationLog(
+                    job_id=job.id,
+                    exam_id=exam_id,
+                    stage="question_bank",
+                    status="failed",
+                    batch_status="BATCH_FAILED",
+                    message=f"Generation worker failed: {str(exc)[:420]}",
+                )
+            )
             db.commit()
     finally:
         db.close()
@@ -1155,6 +1169,48 @@ def assemble_student_papers_from_bank(
     return _execute_generation_request(db, exam, payload, admin, mode_override="assemble")
 
 
+@router.post("/exams/{exam_id}/reset-generation-job")
+def reset_stuck_generation_job(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Unlock an exam whose generation job is stuck in 'running' state after a network/worker hang."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
+    valid_cnt = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.exam_id == exam.id,
+            QuestionBank.question_bank_version == bank_ver,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+        )
+        .count()
+    )
+    now_utc = datetime.now(timezone.utc)
+    running_jobs = (
+        db.query(ExamGenerationJob)
+        .filter(ExamGenerationJob.exam_id == exam.id, ExamGenerationJob.status == "running")
+        .all()
+    )
+    for rjob in running_jobs:
+        rjob.status = "partial_failed" if valid_cnt > 0 else "failed"
+        rjob.completed_at = now_utc
+        rjob.error_message = "Stopped manually by admin so generation can be retried."
+    if running_jobs:
+        db.commit()
+
+    return {
+        "ok": True,
+        "reset_count": len(running_jobs),
+        "status": "partial_failed" if valid_cnt > 0 else "failed",
+    }
+
+
 @router.get("/exams/{exam_id}/generation-status")
 def get_exam_generation_status(
     exam_id: str,
@@ -1237,7 +1293,7 @@ def get_exam_generation_status(
             if last_activity is not None:
                 if last_activity.tzinfo is None:
                     last_activity = last_activity.replace(tzinfo=timezone.utc)
-                if (datetime.now(timezone.utc) - last_activity).total_seconds() > 480:
+                if (datetime.now(timezone.utc) - last_activity).total_seconds() > 180:
                     latest_job.status = "partial_failed" if valid_bank_cnt > 0 else "failed"
                     latest_job.completed_at = datetime.now(timezone.utc)
                     if not latest_job.error_message:

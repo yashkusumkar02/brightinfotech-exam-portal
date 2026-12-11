@@ -54,7 +54,7 @@ def bootstrap_initial_data() -> None:
             if last_ts is not None:
                 if last_ts.tzinfo is None:
                     last_ts = last_ts.replace(tzinfo=timezone.utc)
-                if (now_utc - last_ts).total_seconds() < 120:
+                if (now_utc - last_ts).total_seconds() < 10:
                     continue
             valid_cnt = (
                 db.query(QuestionBank)

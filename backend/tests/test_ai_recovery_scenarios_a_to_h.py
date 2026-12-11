@@ -713,3 +713,25 @@ def test_openrouter_extra_data_and_stale_running_job_recovery(monkeypatch):
     st = client.get(f"/api/v1/admin/exams/{ex_id}/generation-status", headers=admin_hdrs).json()
     assert st["status"] in ("partial_failed", "failed")
     assert "stopped before completion" in (st.get("error_message") or "").lower()
+
+    # Verify manual reset endpoint unlocks any active/stuck running job immediately
+    db = SessionLocal()
+    try:
+        db.add(
+            ExamGenerationJob(
+                exam_id=ex_id,
+                status="running",
+                question_bank_version=1,
+                started_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    reset_res = client.post(f"/api/v1/admin/exams/{ex_id}/reset-generation-job", headers=admin_hdrs)
+    assert reset_res.status_code == 200, reset_res.text
+    assert reset_res.json()["reset_count"] >= 1
+    st_after = client.get(f"/api/v1/admin/exams/{ex_id}/generation-status", headers=admin_hdrs).json()
+    assert st_after["status"] in ("partial_failed", "failed")
