@@ -339,13 +339,16 @@ def _build_user_prompt(
         + req.coding_count
         + req.conceptual_count
     )
+    is_beginner_mode = req.difficulty == "easy" or (
+        req.hard_count == 0 and req.easy_count >= req.medium_count
+    )
     if req.coding_count > 0 and req.mcq_count == 0 and req.output_count == 0:
         schema_items_hint = {
             "course_name": req.course_name,
             "topic": "allowed topic",
-            "difficulty": "easy|medium|hard",
+            "difficulty": "easy|medium" if req.hard_count == 0 else "easy|medium|hard",
             "question_type": "coding",
-            "question_text": "non-trivial problem statement",
+            "question_text": "clear beginner-friendly problem statement" if is_beginner_mode else "clear problem statement",
             "marks": 5.0,
             "options": [],
             "input_description": "stdin description",
@@ -437,6 +440,10 @@ def _build_user_prompt(
     active_rule_lines.append(
         "- Syllabus scope: ONLY use listed topics/reference content; do NOT use OOP/classes, open()/files, try/except, or external libs unless listed.\n"
     )
+    if is_beginner_mode:
+        active_rule_lines.append(
+            "- BEGINNER / FIRST-TIME PYTHON LEARNER MODE: Students are learning Python for the first time. Generate clear, straightforward, basic-level questions ONLY — NEVER include hard algorithmic tricks, nested comprehensions, or confusing edge-case traps. For coding problems, use single-concept beginner tasks (basic input()/print(), simple arithmetic/if-else, single loop, basic string/list/tuple/set operations) with plain step-by-step Input Format & Output Format.\n"
+        )
     if req.mcq_count > 0 or len(active_type_names) != 1:
         active_rule_lines.append(
             "- mcq: 4 distinct non-empty strings in 'options' (include 'code_snippet' for debugging/analysis MCQs), exact match in 'correct_answer', concise 'explanation'.\n"
@@ -447,7 +454,10 @@ def _build_user_prompt(
         )
     if req.coding_count > 0 or len(active_type_names) != 1:
         active_rule_lines.append(
-            "- coding (Programming): non-trivial problem statement requiring stdin input and stdout output, 'input_description', 'output_description', 'constraints', 'starter_code' set strictly to '# Write your code here\\n' (NEVER put solution code in starter_code), complete runnable top-level 'reference_solution' reading raw stdin with input()/sys.stdin and printing result with print(), >=2 'public_test_cases', >=2 'hidden_test_cases' with raw stdin 'input' and exact stdout 'expected_output' matching reference_solution, options=[].\n"
+            f"- coding (Programming): {'clear, straightforward beginner problem' if is_beginner_mode else 'non-trivial problem statement'} requiring stdin input and stdout output, clear line-by-line 'input_description' (e.g. 'Line 1: space-separated integers for Tuple/Set A\\nLine 2: ...'), 'output_description', 'constraints', 'starter_code' set strictly to '# Write your code here\\n' (NEVER put solution code in starter_code), complete runnable top-level 'reference_solution' reading raw stdin with {'input()' if is_beginner_mode else 'input()/sys.stdin'} and printing result with print() (NEVER use eval() or ast.literal_eval()), >=2 'public_test_cases', >=2 'hidden_test_cases' with raw stdin 'input' and exact stdout 'expected_output' matching reference_solution, options=[].\n"
+        )
+        active_rule_lines.append(
+            "- coding STDIN/STDOUT FORMAT (CRITICAL for Lists, Tuples, Sets, Dictionaries): NEVER put Python container brackets/literals like '[1, 2, 3]', '(1, 2, 3)', '{1, 2, 3}', or \"{'a': 1}\" in test-case 'input'! Always pass clean plain stdin: space-separated items on a line (e.g. '10 20 30 20' for a tuple/set/list, or Line 1 + Line 2 for two sets/tuples), and for dictionaries pass count N on Line 1 followed by N lines of 'key value' pairs. Construct the tuple/set/dict inside Python from input().split(). For Set/Dictionary outputs, always sort output deterministically (e.g. ' '.join(map(str, sorted(res))) or sorted 'key: value' lines) — NEVER print an unordered raw Python set like '{1, 2}'.\n"
         )
 
     return (
@@ -1103,6 +1113,43 @@ def _normalize_ai_question_dict(item: Dict[str, Any]) -> Dict[str, Any]:
     return q_data
 
 
+def _validate_coding_io_format(
+    public_test_cases: List[Dict[str, Any]],
+    hidden_test_cases: List[Dict[str, Any]],
+) -> str | None:
+    """Reject Python container literal syntax ('[1, 2]', '(1, 2)', '{1, 2}', \"{'a': 1}\") in coding stdin
+    and non-deterministic raw set repr output ('{1, 2}') so students always get clean, standard stdin/stdout.
+    """
+    for tc in [*(public_test_cases or []), *(hidden_test_cases or [])]:
+        stdin_raw = str(tc.get("input", "") or "").strip()
+        for line in stdin_raw.splitlines():
+            s = line.strip()
+            if len(s) >= 2 and ((s[0] == "[" and s[-1] == "]") or (s[0] == "(" and s[-1] == ")") or (s[0] == "{" and s[-1] == "}")):
+                try:
+                    lit = ast.literal_eval(s)
+                except Exception:  # noqa: BLE001
+                    lit = None
+                if isinstance(lit, (list, tuple, set, dict)):
+                    return (
+                        f"coding test case input {s!r} uses Python container/list literal syntax; "
+                        "use clean plain stdin (e.g. space-separated values '1 2 3' or line-by-line 'N\\nkey value') instead."
+                    )
+        expected_raw = str(tc.get("expected_output", "") or "").strip()
+        for line in expected_raw.splitlines():
+            s = line.strip()
+            if len(s) >= 3 and s[0] == "{" and s[-1] == "}":
+                try:
+                    lit = ast.literal_eval(s)
+                except Exception:  # noqa: BLE001
+                    lit = None
+                if isinstance(lit, set):
+                    return (
+                        f"coding expected_output {s!r} prints an unordered Python set literal; "
+                        "use deterministic sorted space-separated or line-by-line stdout instead."
+                    )
+    return None
+
+
 def validate_coding_reference_solution(
     reference_solution: str,
     public_test_cases: List[Dict[str, Any]],
@@ -1305,6 +1352,12 @@ def validate_generated_questions(
             elif q.question_type == "coding":
                 if not q.public_test_cases and not q.hidden_test_cases:
                     raise ValueError(f"Question {idx + 1}: coding question must include test cases.")
+                io_err = _validate_coding_io_format(
+                    [tc.model_dump() for tc in q.public_test_cases],
+                    [tc.model_dump() for tc in q.hidden_test_cases],
+                )
+                if io_err:
+                    raise ValueError(f"Question {idx + 1}: {io_err}")
                 q.starter_code = sanitize_coding_starter_code(q.starter_code, q.reference_solution)
                 if q.reference_solution and q.reference_solution.strip():
                     ok, ref_err = validate_coding_reference_solution(

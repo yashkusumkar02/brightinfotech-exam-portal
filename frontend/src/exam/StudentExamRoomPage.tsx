@@ -829,6 +829,16 @@ export const StudentExamRoomPage: React.FC = () => {
 
   const currentQ = questions[currentIndex];
 
+  // Pre-fill Custom Stdin Input with Sample #1 whenever switching to a coding question
+  useEffect(() => {
+    if (!currentQ || currentQ.question_type !== 'coding') {
+      setStdinInput('');
+      return;
+    }
+    const firstSample = currentQ.public_test_cases?.[0]?.input ?? '';
+    setStdinInput(firstSample);
+  }, [currentQ?.question_id, currentQ?.question_type]);
+
   const persistAnswer = useCallback(
     async (q: StudentQuestionView, patch: Partial<StudentQuestionView>) => {
       if (!attemptId) return;
@@ -1045,7 +1055,11 @@ export const StudentExamRoomPage: React.FC = () => {
 
           <div className="space-y-1 text-xs text-slate-400 leading-relaxed">
             <p className="text-slate-200 font-medium">Your answers have been saved successfully.</p>
-            <p>Results will be available once released by your instructor.</p>
+            <p>
+              {submittedReceipt.results_released
+                ? 'Your released score summary is shown below.'
+                : 'Results will be available once released by your instructor.'}
+            </p>
           </div>
 
           {submittedReceipt.results_released && submittedReceipt.summary && (
@@ -1347,32 +1361,85 @@ export const StudentExamRoomPage: React.FC = () => {
             ) : (
               <div className="space-y-4 select-text">
                 {(currentQ.input_description || currentQ.output_description || currentQ.constraints) && (
-                  <div className="rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900 p-3.5 space-y-1.5 text-xs">
+                  <div className="rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900 p-3.5 space-y-2 text-xs">
                     {currentQ.input_description && (
-                      <div><strong className="text-indigo-700 dark:text-indigo-300">Input Format:</strong> {currentQ.input_description}</div>
+                      <div>
+                        <strong className="text-indigo-700 dark:text-indigo-300 block mb-0.5">Input Format:</strong>
+                        <p className="whitespace-pre-line text-slate-700 dark:text-slate-200">{currentQ.input_description}</p>
+                      </div>
                     )}
                     {currentQ.output_description && (
-                      <div><strong className="text-indigo-700 dark:text-indigo-300">Output Format:</strong> {currentQ.output_description}</div>
+                      <div>
+                        <strong className="text-indigo-700 dark:text-indigo-300 block mb-0.5">Output Format:</strong>
+                        <p className="whitespace-pre-line text-slate-700 dark:text-slate-200">{currentQ.output_description}</p>
+                      </div>
                     )}
                     {currentQ.constraints && (
-                      <div><strong className="text-indigo-700 dark:text-indigo-300">Constraints:</strong> <span className="font-mono">{currentQ.constraints}</span></div>
+                      <div>
+                        <strong className="text-indigo-700 dark:text-indigo-300">Constraints:</strong>{' '}
+                        <span className="font-mono whitespace-pre-line">{currentQ.constraints}</span>
+                      </div>
                     )}
+                    <div className="pt-1 border-t border-indigo-200/60 dark:border-indigo-900/60 text-[11px] text-indigo-700/90 dark:text-indigo-300/90">
+                      Stdin Tip: Each test case runs separately via <code className="font-mono">input()</code> / <code className="font-mono">sys.stdin.read()</code>. Keep <code className="font-mono">input()</code> empty (no prompt text).
+                    </div>
                   </div>
                 )}
 
                 {currentQ.public_test_cases.length > 0 && (
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs">
-                    <div className="font-semibold text-slate-600 dark:text-slate-300">Public Sample Test Cases</div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-600 dark:text-slate-300">Public Sample Test Cases</span>
+                      <span className="text-[11px] text-slate-400">Exact line breaks preserved below</span>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {currentQ.public_test_cases.map((tc, i) => (
-                        <div key={i} className="rounded-lg bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-700 p-2.5 font-mono text-[11px] space-y-1">
-                          <div><span className="text-slate-400">Sample #{i + 1} Input:</span> {tc.input || '(none)'}</div>
-                          <div><span className="text-slate-400">Expected Output:</span> <span className="text-emerald-400">{tc.expected_output}</span></div>
+                        <div key={i} className="rounded-lg bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-700 p-2.5 font-mono text-[11px] space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-400 font-semibold">Sample #{i + 1}</span>
+                            <button
+                              type="button"
+                              onClick={() => setStdinInput(tc.input || '')}
+                              className="text-[10px] font-sans font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-400 hover:bg-indigo-500/25 transition"
+                            >
+                              Load into Stdin
+                            </button>
+                          </div>
+                          <div>
+                            <div className="text-slate-400 mb-0.5">Input:</div>
+                            <pre className="whitespace-pre-wrap rounded bg-slate-100 dark:bg-slate-900/90 px-2 py-1 text-slate-800 dark:text-slate-100">{tc.input || '(none)'}</pre>
+                          </div>
+                          <div>
+                            <div className="text-slate-400 mb-0.5">Expected Output:</div>
+                            <pre className="whitespace-pre-wrap rounded bg-slate-100 dark:bg-slate-900/90 px-2 py-1 text-emerald-600 dark:text-emerald-400">{tc.expected_output}</pre>
+                          </div>
                         </div>
                       ))}
                     </div>
                   </div>
                 )}
+
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 text-xs space-y-2">
+                  <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    Quick Guide for First-Time Python Coding
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
+                      <strong>1. Read Input:</strong> Use <code className="font-mono">input()</code> with empty parentheses — never write prompt text like <code className="font-mono">input("Enter:")</code>.
+                    </div>
+                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
+                      <strong>2. Test with Run Code:</strong> Click <strong>Run Code</strong> to check your output against Sample #1 &amp; #2 without submitting.
+                    </div>
+                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
+                      <strong>3. Save with Submit Answer:</strong> When tests pass, click <strong>Submit Answer</strong> to save &amp; grade this question.
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                    Common patterns: <span className="text-indigo-600 dark:text-indigo-300">n = int(input())</span> &bull;{' '}
+                    <span className="text-indigo-600 dark:text-indigo-300">nums = list(map(int, input().split()))</span> &bull;{' '}
+                    <span className="text-indigo-600 dark:text-indigo-300">s = set(map(int, input().split()))</span>
+                  </div>
+                </div>
 
                 <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700">
                   <div className="bg-slate-900 text-slate-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-slate-800">
@@ -1422,7 +1489,9 @@ export const StudentExamRoomPage: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium mb-1">Custom Stdin Input (for input())</label>
+                    <label className="block text-xs font-medium mb-1">
+                      Custom Stdin Input <span className="text-[11px] text-slate-400">(click 'Load into Stdin' above or type custom input lines)</span>
+                    </label>
                     <textarea
                       rows={2}
                       value={stdinInput}
@@ -1437,6 +1506,7 @@ export const StudentExamRoomPage: React.FC = () => {
                       disabled={runningCode || submittingCode}
                       onClick={handleRunCode}
                       className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white py-2.5 text-xs font-semibold transition disabled:opacity-50"
+                      title="Test your code against Custom Stdin and Sample Cases without submitting"
                     >
                       <Play className="w-3.5 h-3.5" /> {runningCode ? 'Running...' : 'Run Code'}
                     </button>
@@ -1445,6 +1515,7 @@ export const StudentExamRoomPage: React.FC = () => {
                       disabled={submittingCode || runningCode}
                       onClick={handleSubmitCode}
                       className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 text-xs font-semibold transition disabled:opacity-50"
+                      title="Save and grade your coding answer against all test cases"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" /> {submittingCode ? 'Evaluating...' : 'Submit Answer'}
                     </button>
@@ -1470,11 +1541,18 @@ export const StudentExamRoomPage: React.FC = () => {
                       </div>
                     )}
                     {execOutput.stderr && (
-                      <div>
+                      <div className="space-y-1.5">
                         <div className="text-[10px] uppercase tracking-wider text-rose-400 mb-1">
                           {execOutput.error_type || 'Error Details'}
                         </div>
                         <pre className="text-rose-300 whitespace-pre-wrap">{execOutput.stderr}</pre>
+                        <div className="font-sans text-[11px] rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-amber-200">
+                          {execOutput.stderr.includes('EOFError')
+                            ? 'Hint: EOFError means your code called input() more times than the number of lines in Custom Stdin Input. Check Input Format or click "Load into Stdin".'
+                            : execOutput.stderr.includes('SyntaxError') || execOutput.stderr.includes('IndentationError')
+                            ? 'Hint: Check for missing colons (:), unclosed brackets (), or extra/missing indentation spaces.'
+                            : 'Hint: Read the line number above and compare how many values your code reads vs the Sample Input format.'}
+                        </div>
                       </div>
                     )}
                     {!execOutput.stdout && !execOutput.stderr && <div className="text-slate-500">(no output produced)</div>}

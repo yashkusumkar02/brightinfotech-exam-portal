@@ -101,12 +101,12 @@ const DEFAULT_FORM = {
   mcq_count: 7,
   output_count: 5,
   coding_count: 3,
-  easy_pct: 20,
-  medium_pct: 50,
-  hard_pct: 30,
-  easy_count: 3,
-  medium_count: 8,
-  hard_count: 4,
+  easy_pct: 70,
+  medium_pct: 30,
+  hard_pct: 0,
+  easy_count: 11,
+  medium_count: 4,
+  hard_count: 0,
   difficulty: 'mixed',
   negative_marking_enabled: false,
   negative_marks_per_wrong: 0.25,
@@ -444,7 +444,14 @@ export const AdminExamsPage: React.FC = () => {
           easy_count: Number(form.easy_count),
           medium_count: Number(form.medium_count),
           hard_count: Number(form.hard_count),
-          difficulty: form.difficulty,
+          difficulty:
+            Number(form.hard_count) === 0 && Number(form.medium_count) === 0
+              ? 'easy'
+              : Number(form.easy_count) === 0 && Number(form.hard_count) === 0
+              ? 'medium'
+              : Number(form.easy_count) === 0 && Number(form.medium_count) === 0
+              ? 'hard'
+              : 'mixed',
           negative_marking_enabled: form.negative_marking_enabled,
           negative_marks_per_wrong: Number(form.negative_marks_per_wrong),
           randomize_questions: form.randomize_questions,
@@ -1408,16 +1415,36 @@ export const AdminExamsPage: React.FC = () => {
                 <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                   <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
                     <span className="font-semibold">Difficulty Percentages &amp; Quotas (Easy + Medium + Hard = {difficultySum})</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const d = distributeDifficultyCounts(totalQuestionCount, 100, 0, 0);
+                          setForm({ ...form, easy_pct: 100, medium_pct: 0, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'easy' });
+                        }}
+                        className="rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-100"
+                      >
+                        Beginner (100% Easy)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const d = distributeDifficultyCounts(totalQuestionCount, 70, 30, 0);
+                          setForm({ ...form, easy_pct: 70, medium_pct: 30, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'mixed' });
+                        }}
+                        className="rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-indigo-100"
+                      >
+                        First-Time Standard (70/30/0)
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
                           const d = distributeDifficultyCounts(totalQuestionCount, 20, 50, 30);
-                          setForm({ ...form, easy_pct: 20, medium_pct: 50, hard_pct: 30, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
+                          setForm({ ...form, easy_pct: 20, medium_pct: 50, hard_pct: 30, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'mixed' });
                         }}
-                        className="rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-indigo-100"
+                        className="rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-200"
                       >
-                        Reset 20% / 50% / 30% Default
+                        Balanced (20/50/30)
                       </button>
                       {difficultySum > 0 && difficultySum !== totalQuestionCount && (
                         <span className="text-rose-600 font-semibold">Must equal {totalQuestionCount}</span>

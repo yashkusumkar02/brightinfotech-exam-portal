@@ -696,6 +696,22 @@ def generate_and_prepare_exam_papers(
             round_num = 0
             max_rounds = max(8, total_missing_bank * 3 + 4)
             allowed_topics = list(exam.syllabus_topics or [])
+            allowed_low_blob = " ".join(t.lower() for t in allowed_topics if t)
+            coding_hints = [
+                "Focus coding problems on numeric or arithmetic stdin->stdout algorithms.",
+                "Focus coding problems on string parsing and transformation from stdin.",
+                "Focus coding problems on modular functions/loops called cleanly from top-level input()/print().",
+            ]
+            if not allowed_topics or any(k in allowed_low_blob for k in ("list", "array", "collection")):
+                coding_hints.append("Focus coding problems on space-separated list processing and filtering from stdin.")
+            if not allowed_topics or any(k in allowed_low_blob for k in ("tuple", "set")):
+                coding_hints.append(
+                    "Focus coding problems on tuples or sets constructed from plain space-separated stdin lines (NO Python brackets in stdin, sorted deterministic stdout)."
+                )
+            if not allowed_topics or any(k in allowed_low_blob for k in ("dict", "dictionary", "map", "frequency")):
+                coding_hints.append(
+                    "Focus coding problems on dictionaries/frequency maps built from line-by-line 'key value' stdin (never raw dict literals)."
+                )
             combined_ref = "\n\n".join(
                 part.strip()
                 for part in (exam.syllabus_text or "", getattr(exam, "reference_study_material", "") or "")
@@ -705,13 +721,7 @@ def generate_and_prepare_exam_papers(
             consecutive_zero_saves = 0
             last_retry_feedback = ""
             focus_hints_by_type = {
-                "coding": (
-                    "Focus coding problems on numeric or arithmetic stdin->stdout algorithms.",
-                    "Focus coding problems on string parsing and transformation from stdin.",
-                    "Focus coding problems on lists, filtering, and multi-condition aggregation over stdin.",
-                    "Focus coding problems on dictionaries, frequency maps, or sets from stdin.",
-                    "Focus coding problems on modular functions called cleanly from top-level input()/print().",
-                ),
+                "coding": tuple(coding_hints),
                 "output_based": (
                     "Focus output_based snippets on loop counters with conditional continue/break.",
                     "Focus output_based snippets on list slicing, aliasing, and in-place mutation.",

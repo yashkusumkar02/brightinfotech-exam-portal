@@ -1361,4 +1361,81 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     expect(screen.getByText('What causes RecursionError?')).toBeInTheDocument();
     expect(screen.getByText('Missing base case')).toBeInTheDocument();
   });
+
+  it('preserves multiline Sample Input/Output and auto-populates Custom Stdin on Tuple/Set coding questions', async () => {
+    localStorage.setItem('bit_token', 'fake-student-jwt');
+    localStorage.setItem('bit_role', 'student');
+    sessionStorage.setItem('bit_exam_session_att-tuple-1', 'tok-tuple-1');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-t1', student_code: 'BIT-0002-TUP', full_name: 'Aarav Sharma' }),
+        });
+      }
+      if (url.includes('/student/attempts/att-tuple-1/paper')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            attempt_id: 'att-tuple-1',
+            exam_id: 'ex-tuple',
+            exam_title: 'Python Start to Sets Exam',
+            allow_navigation: true,
+            require_camera_proctoring: false,
+            require_fullscreen: false,
+            monitor_tab_switch: false,
+            max_tab_switches: 2,
+            tab_switch_count: 0,
+            warning_threshold: 5,
+            warning_count: 0,
+            remaining_seconds: 1800,
+            questions: [
+              {
+                question_id: 'q-set-1',
+                question_order: 1,
+                topic: 'Sets',
+                difficulty: 'hard',
+                question_type: 'coding',
+                question_text: 'Find sorted intersection of Set A and Set B.',
+                marks: 5,
+                options: [],
+                starter_code: '# Write your code here\n',
+                input_description: 'Line 1: Set A integers\nLine 2: Set B integers',
+                output_description: 'Sorted common values or NONE',
+                constraints: '1 <= N <= 100',
+                public_test_cases: [
+                  { input: '1 2 3 4\n3 4 5 6', expected_output: '3 4', weight: 1 },
+                  { input: '10 20 30\n40 50', expected_output: 'NONE', weight: 1 },
+                ],
+                marked_for_review: false,
+                visited: true,
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ institute_name: 'BrightInfoTech' }),
+      });
+    }) as any;
+
+    renderWithRoute('/student/attempts/att-tuple-1');
+    expect(await screen.findByText('Find sorted intersection of Set A and Set B.')).toBeInTheDocument();
+    const stdinBox = screen.getByPlaceholderText('Enter test input lines...') as HTMLTextAreaElement;
+    // Automatically pre-filled with Sample #1 multi-line stdin
+    expect(stdinBox.value).toBe('1 2 3 4\n3 4 5 6');
+
+    const loadBtns = screen.getAllByRole('button', { name: /Load into Stdin/i });
+    expect(loadBtns).toHaveLength(2);
+    fireEvent.click(loadBtns[1]);
+    expect(stdinBox.value).toBe('10 20 30\n40 50');
+  });
 });
