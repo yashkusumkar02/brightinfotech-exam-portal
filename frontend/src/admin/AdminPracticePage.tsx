@@ -573,8 +573,17 @@ export const AdminPracticePage: React.FC = () => {
           {loading ? (
             <LoadingSpinner label="Loading Practice Questions..." />
           ) : questions.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-neutral-300 bg-white p-12 text-center text-sm text-neutral-500">
-              No practice questions yet. Click &quot;Create Practice Question&quot; to publish coding challenges for students.
+            <div className="rounded-2xl border border-dashed border-neutral-300 bg-white p-12 text-center text-sm text-neutral-500 space-y-3">
+              <p>
+                No practice questions yet. Generate verified Python questions automatically with AI or create one manually.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowAiModal(true)}
+                className="inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white px-4 py-2 text-xs font-semibold shadow-sm"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-orange-400" /> Open AI Question Generator
+              </button>
             </div>
           ) : (
             <div className="space-y-3">
@@ -871,6 +880,25 @@ export const AdminPracticePage: React.FC = () => {
           </>
         }
       >
+        {!editingId && (
+          <div className="rounded-xl border border-orange-200 bg-orange-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-neutral-800">
+              <span className="font-bold text-orange-700">Want AI to create questions automatically?</span>{' '}
+              Generate 1–15 sandbox-verified Python challenges using your Exam AI models.
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowFormModal(false);
+                setShowAiModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white px-3 py-1.5 text-xs font-semibold shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-orange-400" /> Switch to AI Generator
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="sm:col-span-2">
             <label className="block text-xs font-medium mb-1">Question Title *</label>
