@@ -209,7 +209,11 @@ def test_full_student_exam_from_start_topics_through_tuples_and_sets(monkeypatch
                 "reference_solution": (
                     "vals = tuple(map(int, input().split()))\n"
                     "k = int(input().strip())\n"
-                    "print(sum(1 for v in vals if v > k))\n"
+                    "count = 0\n"
+                    "for v in vals:\n"
+                    "    if v > k:\n"
+                    "        count += 1\n"
+                    "print(count)\n"
                 ),
                 "public_test_cases": [
                     {"input": "10 25 5 30 15\n15", "expected_output": "2", "weight": 1.0},

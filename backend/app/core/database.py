@@ -151,6 +151,8 @@ def init_db() -> None:
             "proctor_copy_paste_restrict": "ALTER TABLE exams ADD COLUMN proctor_copy_paste_restrict BOOLEAN NOT NULL DEFAULT TRUE",
             "proctor_camera_disconnect_alert": "ALTER TABLE exams ADD COLUMN proctor_camera_disconnect_alert BOOLEAN NOT NULL DEFAULT TRUE",
             "proctor_auto_submit_timer": "ALTER TABLE exams ADD COLUMN proctor_auto_submit_timer BOOLEAN NOT NULL DEFAULT TRUE",
+            "syllabus_snapshot": "ALTER TABLE exams ADD COLUMN syllabus_snapshot JSON NOT NULL DEFAULT '[]'",
+            "papers_outdated": "ALTER TABLE exams ADD COLUMN papers_outdated BOOLEAN NOT NULL DEFAULT FALSE",
         },
     )
     _ensure_columns(

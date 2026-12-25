@@ -446,6 +446,8 @@ class ExamOut(BaseModel):
     proctoring_enabled_student_ids: List[str] = Field(default_factory=list)
     proctoring_disabled_student_ids: List[str] = Field(default_factory=list)
     syllabus_topics: List[str]
+    syllabus_snapshot: List[str] = Field(default_factory=list)
+    papers_outdated: bool = False
     has_syllabus_document: bool = False
     exam_date: date
     start_time: time

@@ -216,13 +216,18 @@ def _normalize_and_validate_practice_item(
         return None, f"Question '{title}' omitted reference_solution."
 
     input_format = str(raw.get("input_format") or "").strip()
+    output_format = str(raw.get("output_format") or "").strip()
     curr_ok, curr_err, validation_summary = validate_question_curriculum_and_difficulty(
         language=language,
         selected_topics=selected_topics,
         difficulty=difficulty,
+        question_type="coding",
+        question_text=f"{title}\n{description}",
+        topic=topic,
         reference_solution=reference_solution,
         starter_code=None,
         input_format=input_format,
+        output_format=output_format,
         test_cases=parsed_cases,
     )
     if not curr_ok:

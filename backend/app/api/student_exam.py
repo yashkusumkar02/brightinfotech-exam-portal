@@ -58,6 +58,7 @@ from app.security.auth import (
 )
 from app.security.rate_limit import enforce_rate_limit, rate_limiter
 from app.services.exam_lifecycle import compute_attempt_hard_expiry, sync_expired_exams
+from app.services.paper_generation_service import revalidate_exam_question_row
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -192,7 +193,23 @@ def _build_student_question_views(
         .all()
     )
     q_ids = [a.question_id for a in allocs]
-    questions = {q.id: q for q in db.query(QuestionBank).filter(QuestionBank.id.in_(q_ids)).all()} if q_ids else {}
+    questions: Dict[str, QuestionBank] = {}
+    if q_ids:
+        approved_rows = (
+            db.query(QuestionBank)
+            .filter(
+                QuestionBank.id.in_(q_ids),
+                QuestionBank.exam_id == exam.id,
+                QuestionBank.is_approved.is_(True),
+                QuestionBank.validation_status == "valid",
+                QuestionBank.syllabus_topic_verified.is_(True),
+            )
+            .all()
+        )
+        for row in approved_rows:
+            ok_curr, _err_curr, _sum_curr = revalidate_exam_question_row(exam, row)
+            if ok_curr:
+                questions[row.id] = row
     answers = {
         a.question_id: a
         for a in db.query(StudentAnswer).filter(StudentAnswer.attempt_id == attempt_id).all()
@@ -504,11 +521,15 @@ def _sync_allocations_from_pregenerated_paper(
     if alloc_cnt > 0:
         return alloc_cnt
 
+    bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
+    if bool(getattr(exam, "papers_outdated", False)):
+        return 0
     paper = (
         db.query(StudentExamPaper)
         .filter(
             StudentExamPaper.exam_id == exam.id,
             StudentExamPaper.student_id == student.id,
+            StudentExamPaper.question_bank_version == bank_ver,
             StudentExamPaper.is_active.is_(True),
             StudentExamPaper.status == "ready",
         )
@@ -523,6 +544,28 @@ def _sync_allocations_from_pregenerated_paper(
         .order_by(StudentExamPaperQuestion.question_order.asc())
         .all()
     )
+    if not pqs:
+        return 0
+    pq_qids = [pq.question_id for pq in pqs]
+    valid_q_map = {
+        row.id: row
+        for row in db.query(QuestionBank)
+        .filter(
+            QuestionBank.id.in_(pq_qids),
+            QuestionBank.exam_id == exam.id,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+            QuestionBank.syllabus_topic_verified.is_(True),
+        )
+        .all()
+    }
+    for pq in pqs:
+        row = valid_q_map.get(pq.question_id)
+        if not row:
+            return 0
+        ok_curr, _err_curr, _sum_curr = revalidate_exam_question_row(exam, row)
+        if not ok_curr:
+            return 0
     for pq in pqs:
         db.add(
             ExamQuestionAllocation(
@@ -919,6 +962,19 @@ def save_student_answer(
     )
     if not alloc:
         raise HTTPException(status_code=403, detail="Question is not part of your allocated examination paper.")
+    q_chk = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.id == payload.question_id,
+            QuestionBank.exam_id == exam.id,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+            QuestionBank.syllabus_topic_verified.is_(True),
+        )
+        .first()
+    )
+    if not q_chk or not revalidate_exam_question_row(exam, q_chk)[0]:
+        raise HTTPException(status_code=403, detail="Question is not approved or failed syllabus validation for this examination.")
 
     _check_session_token(db, attempt, student.id, x_exam_session_token, bit_exam_session)
 
@@ -965,9 +1021,30 @@ def run_student_code(
     if now > compute_attempt_hard_expiry(attempt, exam_run) + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
         raise HTTPException(status_code=400, detail="Examination time expired.")
 
-    q = db.query(QuestionBank).filter(QuestionBank.id == payload.question_id).first()
-    if not q or q.question_type != "coding":
-        raise HTTPException(status_code=400, detail="Invalid coding question.")
+    alloc = (
+        db.query(ExamQuestionAllocation)
+        .filter(
+            ExamQuestionAllocation.exam_id == attempt.exam_id,
+            ExamQuestionAllocation.student_id == student.id,
+            ExamQuestionAllocation.question_id == payload.question_id,
+        )
+        .first()
+    )
+    if not alloc:
+        raise HTTPException(status_code=403, detail="Question is not part of your allocated examination paper.")
+    q = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.id == payload.question_id,
+            QuestionBank.exam_id == attempt.exam_id,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+            QuestionBank.syllabus_topic_verified.is_(True),
+        )
+        .first()
+    )
+    if not q or q.question_type != "coding" or not revalidate_exam_question_row(exam_run, q)[0]:
+        raise HTTPException(status_code=403, detail="Coding question is not approved for your examination paper.")
 
     _check_session_token(db, attempt, student.id, x_exam_session_token, bit_exam_session)
 
@@ -1035,9 +1112,19 @@ def submit_coding_answer(
     if not alloc:
         raise HTTPException(status_code=403, detail="Question not assigned.")
 
-    q = db.query(QuestionBank).filter(QuestionBank.id == payload.question_id).first()
-    if not q or q.question_type != "coding":
-        raise HTTPException(status_code=400, detail="Invalid coding question.")
+    q = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.id == payload.question_id,
+            QuestionBank.exam_id == attempt.exam_id,
+            QuestionBank.is_approved.is_(True),
+            QuestionBank.validation_status == "valid",
+            QuestionBank.syllabus_topic_verified.is_(True),
+        )
+        .first()
+    )
+    if not q or q.question_type != "coding" or not revalidate_exam_question_row(exam_sub, q)[0]:
+        raise HTTPException(status_code=403, detail="Coding question is not approved for your examination paper.")
 
     _check_session_token(db, attempt, student.id, x_exam_session_token, bit_exam_session)
 

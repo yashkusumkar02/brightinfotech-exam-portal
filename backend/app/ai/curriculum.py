@@ -182,6 +182,16 @@ PRACTICE_QUESTION_TYPES: List[Dict[str, str]] = [
 ]
 
 _MULTI_NUM_ONE_LINE_RE = re.compile(r"^\s*-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){1,}\s*$")
+_STRING_TASK_LEAK_RE = re.compile(
+    r"\b(?:"
+    r"read\s+a\s+string|reads?\s+(?:a|an)\s+(?:non-?empty\s+)?string|given\s+(?:a|the)\s+string|"
+    r"input\s+string|non-?empty\s+string|string\s+length|length\s+of\s+(?:a|the)\s+string|"
+    r"reverse\s+(?:a|the)\s+string|reversed\s+string|reverse\s+of\s+(?:a|the)\s+string|"
+    r"string\s+slicing|string\s+indexing|number\s+of\s+characters|character\s+count|"
+    r"count\s+(?:the\s+)?vowels|palindrome|substring|uppercase|lowercase|anagram"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def resolve_curriculum_capabilities(selected_topics: List[str] | None) -> Dict[str, Any]:
@@ -365,17 +375,49 @@ def _loop_depth(node: ast.AST, depth: int = 0) -> int:
     return max_d
 
 
+def is_strict_curriculum_topics(selected_topics: List[str] | None) -> bool:
+    """Return True when the exam/question uses granular curriculum checklist topics."""
+    if not selected_topics:
+        return False
+    low = {str(t).strip().lower() for t in selected_topics if str(t).strip()}
+    if "full python" in low or "all python" in low:
+        return False
+    markers = {
+        "print statements", "data types", "type casting", "input and output", "operators",
+        "if", "if-else", "if-elif-else", "nested if", "logical operators", "comparison operators",
+        "for loop", "for loops", "while loop", "while loops", "range()", "range", "break",
+        "continue", "nested loops", "nested loop", "strings", "lists", "tuples", "sets",
+        "dictionaries", "function basics", "parameters", "arguments", "return statements",
+        "file handling", "exception handling", "list comprehension", "lambda",
+        "map()", "filter()", "enumerate()", "zip()",
+    }
+    return bool(low & markers)
+
+
 def validate_python_curriculum_ast(
     code_text: str,
     selected_topics: List[str] | None,
     *,
     input_format: str = "",
+    output_format: str = "",
+    question_text: str = "",
+    question_type: str = "coding",
+    topic: str = "",
     test_cases: List[Dict[str, Any]] | None = None,
 ) -> Tuple[bool, Optional[str]]:
-    """Verify code_text & test-case input format only use concepts in selected_topics."""
+    """Verify code_text, problem text, intended concept, and test-case format against strict allowlist."""
     caps = resolve_curriculum_capabilities(selected_topics)
     if caps["unrestricted"]:
         return True, None
+
+    if not caps["allow_strings"] and (question_type == "coding" or is_strict_curriculum_topics(selected_topics)):
+        problem_blob = "\n".join(p for p in (question_text, input_format, output_format) if p)
+        m_str = _STRING_TASK_LEAK_RE.search(problem_blob)
+        if m_str:
+            return False, (
+                f"Rejected: This question requires String manipulation ('{m_str.group(0)}'), "
+                "which is not included in the selected examination syllabus."
+            )
 
     if not caps["allow_split"]:
         low_fmt = (input_format or "").lower()
@@ -404,11 +446,26 @@ def validate_python_curriculum_ast(
     if not caps["allow_nested_loops"] and _loop_depth(tree) > 1:
         return False, "Uses nested loops, which were not marked as taught."
 
+    has_for = False
+    has_while = False
+    has_if = False
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and any(alias.name == "sys" or alias.name.startswith("sys.") for alias in node.names):
-            return False, "Uses 'import sys' / sys.stdin; use simple input() instead for beginner compatibility."
-        if isinstance(node, ast.ImportFrom) and (node.module or "") == "sys":
-            return False, "Uses 'from sys import ...'; use simple input() instead for beginner compatibility."
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            mod_names = (
+                [alias.name.split(".")[0] for alias in node.names]
+                if isinstance(node, ast.Import)
+                else ([node.module.split(".")[0]] if node.module else [])
+            )
+            for mod in mod_names:
+                if mod == "sys":
+                    return False, (
+                        "Rejected: The reference solution uses sys/sys.stdin.readline(), "
+                        "which is not permitted in the selected beginner curriculum; use input() instead."
+                    )
+                if mod in ("json", "csv") and caps["allow_file_handling"]:
+                    continue
+                return False, f"Rejected: Imports module '{mod}', which is not permitted in the selected syllabus."
         if isinstance(node, ast.Subscript) and not (
             caps["allow_strings"] or caps["allow_lists"] or caps["allow_tuples"] or caps["allow_dicts"]
         ):
@@ -419,16 +476,22 @@ def validate_python_curriculum_ast(
             return False, "Uses try/except, which was not marked as taught."
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not caps["allow_functions"]:
             return False, "Uses def functions, which were not marked as taught."
-        if isinstance(node, (ast.For, ast.AsyncFor)) and not caps["allow_for"]:
-            return False, "Uses a for loop, which was not marked as taught."
-        if isinstance(node, ast.While) and not caps["allow_while"]:
-            return False, "Uses a while loop, which was not marked as taught."
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            has_for = True
+            if not caps["allow_for"]:
+                return False, "Uses a for loop, which was not marked as taught."
+        if isinstance(node, ast.While):
+            has_while = True
+            if not caps["allow_while"]:
+                return False, "Uses a while loop, which was not marked as taught."
         if isinstance(node, ast.Break) and not caps["allow_break"]:
             return False, "Uses break, which was not marked as taught."
         if isinstance(node, ast.Continue) and not caps["allow_continue"]:
             return False, "Uses continue, which was not marked as taught."
-        if isinstance(node, (ast.If, ast.IfExp)) and not caps["allow_if"]:
-            return False, "Uses if/else conditionals, which were not marked as taught."
+        if isinstance(node, (ast.If, ast.IfExp)):
+            has_if = True
+            if not caps["allow_if"]:
+                return False, "Uses if/else conditionals, which were not marked as taught."
         if isinstance(node, ast.Lambda) and not caps["allow_lambda"]:
             return False, "Uses lambda, which was not marked as taught."
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and not caps["allow_list_comp"]:
@@ -476,6 +539,16 @@ def validate_python_curriculum_ast(
             ):
                 return False, f"Uses string method .{node.attr}(), which requires Strings to be taught."
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id == "len" and not (
+                caps["allow_strings"]
+                or caps["allow_lists"]
+                or caps["allow_tuples"]
+                or caps["allow_sets"]
+                or caps["allow_dicts"]
+            ):
+                return False, (
+                    "Rejected: Uses len(), which requires Strings or collection types not included in the selected syllabus."
+                )
             if node.id == "map" and not caps["allow_map"]:
                 return False, "Uses map(), which was not marked as taught."
             if node.id == "filter" and not caps["allow_filter"]:
@@ -494,6 +567,35 @@ def validate_python_curriculum_ast(
                 return False, "Uses set(), which was not marked as taught."
             if node.id == "tuple" and not caps["allow_tuples"]:
                 return False, "Uses tuple(), which was not marked as taught."
+            if node.id in ("sorted", "reversed") and not (
+                caps["allow_strings"] or caps["allow_lists"] or caps["allow_tuples"] or caps["allow_sets"] or caps["allow_dicts"]
+            ):
+                return False, f"Rejected: Uses {node.id}(), which requires Strings or collections not in the selected syllabus."
+
+    if question_type == "coding" and stripped:
+        t_low = (topic or "").strip().lower()
+        q_low = (question_text or "").strip().lower()
+        requires_for = t_low in ("for loop", "for loops") or bool(re.search(r"\b(?:using|with|use)\s+(?:a\s+)?for\s+loop\b", q_low))
+        requires_while = t_low in ("while loop", "while loops") or bool(re.search(r"\b(?:using|with|use)\s+(?:a\s+)?while\s+loop\b", q_low))
+        requires_nested = t_low in ("nested loops", "nested loop") or bool(re.search(r"\bnested\s+loops?\b", q_low))
+        requires_if = t_low in ("if", "if-else", "if-elif-else", "nested if")
+
+        if requires_for and not has_for:
+            return False, (
+                "Rejected: Question assesses 'for loop', but the reference solution uses a shortcut without a for loop."
+            )
+        if requires_while and not has_while:
+            return False, (
+                "Rejected: Question assesses 'while loop', but the reference solution does not use a while loop."
+            )
+        if requires_nested and _loop_depth(tree) < 2:
+            return False, (
+                "Rejected: Question assesses 'nested loops', but the reference solution does not contain nested loops."
+            )
+        if requires_if and not has_if:
+            return False, (
+                f"Rejected: Question assesses '{topic}', but the reference solution does not use an if/else conditional."
+            )
 
     return True, None
 
@@ -503,15 +605,41 @@ def validate_question_curriculum_and_difficulty(
     language: str = "python",
     selected_topics: List[str] | None,
     difficulty: str,
+    question_type: str = "coding",
+    question_text: str = "",
+    topic: str = "",
     code_snippet: str | None = None,
     reference_solution: str | None = None,
     starter_code: str | None = None,
     input_format: str = "",
+    output_format: str = "",
     test_cases: List[Dict[str, Any]] | None = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-    """Run curriculum, starter-code, difficulty, and test-case consistency checks."""
+    """Run curriculum, starter-code, difficulty, intended-concept, and test-case consistency checks."""
     lang = (language or "python").strip().lower()
     if lang == "python":
+        caps = resolve_curriculum_capabilities(selected_topics)
+        if (
+            not caps["unrestricted"]
+            and not caps["allow_strings"]
+            and (question_type == "coding" or is_strict_curriculum_topics(selected_topics))
+        ):
+            problem_blob = "\n".join(p for p in (question_text, input_format, output_format) if p)
+            m_str = _STRING_TASK_LEAK_RE.search(problem_blob)
+            if m_str:
+                err = (
+                    f"Rejected: This question requires String manipulation ('{m_str.group(0)}'), "
+                    "which is not included in the selected examination syllabus."
+                )
+                return False, err, {
+                    "curriculum_compatible": False,
+                    "difficulty_verified": False,
+                    "test_cases_validated": False,
+                    "ready_for_review": False,
+                    "status": "rejected",
+                    "notes": err,
+                }
+
         for label, src in (
             ("reference_solution", reference_solution or ""),
             ("code_snippet", code_snippet or ""),
@@ -523,6 +651,10 @@ def validate_question_curriculum_and_difficulty(
                 src,
                 selected_topics,
                 input_format=input_format if label == "reference_solution" else "",
+                output_format=output_format if label == "reference_solution" else "",
+                question_text=question_text if label in ("reference_solution", "code_snippet") else "",
+                question_type=question_type,
+                topic=topic if label in ("reference_solution", "code_snippet") else "",
                 test_cases=test_cases if label == "reference_solution" else None,
             )
             if not ok:
@@ -531,14 +663,19 @@ def validate_question_curriculum_and_difficulty(
                     "difficulty_verified": False,
                     "test_cases_validated": False,
                     "ready_for_review": False,
+                    "status": "rejected",
                     "notes": err,
                 }
-        # Even when there is no reference_solution (e.g. MCQ with no snippet), still check test_cases if provided
-        if not (reference_solution or "").strip() and test_cases:
+        # Even when there is no reference_solution (e.g. MCQ with no snippet), still check text & test_cases
+        if not (reference_solution or "").strip():
             ok, err = validate_python_curriculum_ast(
                 "",
                 selected_topics,
                 input_format=input_format,
+                output_format=output_format,
+                question_text=question_text,
+                question_type=question_type,
+                topic=topic,
                 test_cases=test_cases,
             )
             if not ok:
@@ -547,6 +684,7 @@ def validate_question_curriculum_and_difficulty(
                     "difficulty_verified": False,
                     "test_cases_validated": False,
                     "ready_for_review": False,
+                    "status": "rejected",
                     "notes": err,
                 }
 
@@ -555,6 +693,7 @@ def validate_question_curriculum_and_difficulty(
         "difficulty_verified": difficulty in ("easy", "medium", "hard"),
         "test_cases_validated": bool(test_cases) if reference_solution else True,
         "ready_for_review": True,
+        "status": "valid",
         "checked_topics": list(selected_topics or []),
         "notes": f"Verified against {', '.join(selected_topics or ['Full Python'])}.",
     }

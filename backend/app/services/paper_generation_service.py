@@ -11,6 +11,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy.orm import Session
 
+from app.ai.curriculum import (
+    is_strict_curriculum_topics,
+    resolve_curriculum_capabilities,
+    validate_question_curriculum_and_difficulty,
+)
 from app.ai.question_generator import (
     AIProviderError,
     BatchParseError,
@@ -114,6 +119,163 @@ def _allocate_counts_largest_remainder(total: int, ratios: Dict[str, float]) -> 
     return counts
 
 
+def revalidate_exam_question_row(exam: Exam, row: QuestionBank) -> Tuple[bool, str, Dict[str, Any]]:
+    """Run live curriculum + structural compliance check for a QuestionBank row against exam.syllabus_topics."""
+    if not row.is_approved:
+        reason = "Needs Review: Question is not approved for examination delivery."
+        return False, reason, {"curriculum_compatible": False, "status": "needs_review", "notes": reason}
+
+    if row.question_type in ("mcq", "output_based"):
+        opts = list(row.options or [])
+        if not row.correct_answer or row.correct_answer not in opts:
+            reason = "Rejected: Objective question is missing a valid correct answer matching its options."
+            return False, reason, {"curriculum_compatible": False, "status": "rejected", "notes": reason}
+    elif row.question_type == "coding":
+        if not (row.public_test_cases or []) and not (row.hidden_test_cases or []):
+            reason = "Rejected: Coding question has no test cases."
+            return False, reason, {"curriculum_compatible": False, "status": "rejected", "notes": reason}
+
+    selected_topics = list(exam.syllabus_topics or [])
+    strict_topics = is_strict_curriculum_topics(selected_topics)
+    # Run AST + concept check on ALL coding questions when syllabus_topics is configured,
+    # and on ALL question types when granular checklist topics are selected.
+    if selected_topics and (strict_topics or row.question_type == "coding"):
+        ok, err, summary = validate_question_curriculum_and_difficulty(
+            language=getattr(exam, "coding_language", "python") or "python",
+            selected_topics=selected_topics,
+            difficulty=row.difficulty or "easy",
+            question_type=row.question_type or "coding",
+            question_text=row.question_text or "",
+            topic=row.topic or "",
+            code_snippet=row.code_snippet,
+            reference_solution=row.reference_solution,
+            starter_code=row.starter_code,
+            input_format=row.input_description or "",
+            output_format=row.output_description or "",
+            test_cases=[*(row.public_test_cases or []), *(row.hidden_test_cases or [])],
+        )
+        if not ok:
+            return False, err or "Curriculum validation failed.", summary
+        return True, "", summary
+
+    summary = dict(getattr(row, "validation_summary", None) or {})
+    summary.setdefault("curriculum_compatible", True)
+    summary["status"] = "valid"
+    summary["checked_topics"] = selected_topics
+    return True, "", summary
+
+
+def evaluate_exam_syllabus_compliance(
+    db: Session,
+    exam: Exam,
+    *,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Audit all active bank questions & active student papers against the latest exam syllabus."""
+    bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
+    rows = (
+        db.query(QuestionBank)
+        .filter(
+            QuestionBank.exam_id == exam.id,
+            QuestionBank.question_bank_version == bank_ver,
+        )
+        .order_by(QuestionBank.sort_order.asc(), QuestionBank.created_at.asc())
+        .all()
+    )
+
+    validated_cnt = 0
+    rejected_cnt = 0
+    needs_review_cnt = 0
+    rejected_items: List[Dict[str, Any]] = []
+    dirty = False
+
+    for row in rows:
+        is_ok, reason, summary = revalidate_exam_question_row(exam, row)
+        if is_ok:
+            validated_cnt += 1
+            if persist and (row.validation_status != "valid" or not bool(getattr(row, "syllabus_topic_verified", True))):
+                row.validation_status = "valid"
+                row.syllabus_topic_verified = True
+                row.validation_summary = summary
+                dirty = True
+        else:
+            item_status = summary.get("status", "rejected")
+            if item_status == "needs_review":
+                needs_review_cnt += 1
+            else:
+                rejected_cnt += 1
+            if persist:
+                target_val_status = "needs_review" if item_status == "needs_review" else "rejected"
+                if row.validation_status != target_val_status or bool(getattr(row, "syllabus_topic_verified", True)):
+                    row.validation_status = target_val_status
+                    row.syllabus_topic_verified = False
+                    row.validation_summary = summary
+                    dirty = True
+            rejected_items.append({
+                "id": row.id,
+                "topic": row.topic,
+                "question_type": row.question_type,
+                "difficulty": row.difficulty,
+                "question_text": (row.question_text or "")[:180],
+                "status": item_status,
+                "reason": reason,
+            })
+
+    active_papers = (
+        db.query(StudentExamPaper)
+        .filter(
+            StudentExamPaper.exam_id == exam.id,
+            StudentExamPaper.is_active.is_(True),
+            StudentExamPaper.status == "ready",
+        )
+        .all()
+    )
+    row_by_id = {r.id: r for r in rows}
+    paper_invalid_reasons: List[str] = []
+    for p in active_papers:
+        if int(getattr(p, "question_bank_version", 1) or 1) != bank_ver:
+            paper_invalid_reasons.append(f"Student paper v{p.paper_version} belongs to outdated bank version.")
+            continue
+        pqs = db.query(StudentExamPaperQuestion).filter(StudentExamPaperQuestion.paper_id == p.id).all()
+        for pq in pqs:
+            q_row = row_by_id.get(pq.question_id)
+            if not q_row or q_row.validation_status != "valid" or not bool(getattr(q_row, "syllabus_topic_verified", True)):
+                paper_invalid_reasons.append(
+                    f"Paper includes unvalidated/rejected question {pq.question_id[:8]}."
+                )
+
+    papers_outdated = bool(getattr(exam, "papers_outdated", False)) or bool(paper_invalid_reasons)
+    if dirty and persist:
+        if rejected_cnt > 0 or papers_outdated:
+            exam.papers_ready = False
+        db.commit()
+
+    publish_block_reason = None
+    if papers_outdated:
+        publish_block_reason = "Syllabus or bank changed; existing generated papers are outdated and must be regenerated."
+    elif rejected_cnt > 0 or needs_review_cnt > 0:
+        publish_block_reason = (
+            f"{rejected_cnt} rejected and {needs_review_cnt} review-pending question(s) fail syllabus compliance."
+        )
+    elif len(rows) == 0:
+        publish_block_reason = "No validated questions generated for the current syllabus yet."
+
+    return {
+        "exam_id": exam.id,
+        "selected_syllabus_topics": list(exam.syllabus_topics or []),
+        "syllabus_snapshot": list(getattr(exam, "syllabus_snapshot", None) or exam.syllabus_topics or []),
+        "question_bank_version": bank_ver,
+        "total_generated": len(rows),
+        "curriculum_validated": validated_cnt,
+        "rejected": rejected_cnt,
+        "needs_review": needs_review_cnt,
+        "papers_outdated": papers_outdated,
+        "publish_blocked": bool(publish_block_reason),
+        "publish_block_reason": publish_block_reason,
+        "rejected_questions": rejected_items,
+    }
+
+
 def compute_question_bank_readiness(
     db: Session,
     exam: Exam,
@@ -139,7 +301,7 @@ def compute_question_bank_readiness(
     }
 
     bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
-    valid_rows = (
+    candidate_rows = (
         db.query(QuestionBank)
         .filter(
             QuestionBank.exam_id == exam.id,
@@ -149,11 +311,19 @@ def compute_question_bank_readiness(
         )
         .all()
     )
+    valid_rows: List[QuestionBank] = []
+    syllabus_verified = True
+    for r in candidate_rows:
+        ok_curr, _err_curr, _sum_curr = revalidate_exam_question_row(exam, r)
+        if ok_curr:
+            valid_rows.append(r)
+        else:
+            syllabus_verified = False
+
     by_type: Dict[str, List[QuestionBank]] = defaultdict(list)
     diff_valid = Counter()
     answer_keys_valid = True
     coding_tests_valid = True
-    syllabus_verified = True
 
     for row in valid_rows:
         if row.question_type in ("mcq", "output_based", "coding"):
@@ -563,8 +733,9 @@ def generate_and_prepare_exam_papers(
             db.add(job)
         db.flush()
 
-        # Load already-validated approved questions once at job start (zero repeated full-bank reads inside loop)
-        existing_bank_rows = (
+        # Load & re-validate existing QuestionBank rows against the LATEST exam syllabus
+        # so stale/legacy questions from unselected topics can NEVER enter paper assembly.
+        existing_bank_rows_raw = (
             db.query(QuestionBank)
             .filter(
                 QuestionBank.exam_id == exam.id,
@@ -574,6 +745,19 @@ def generate_and_prepare_exam_papers(
             )
             .all()
         )
+        existing_bank_rows: List[QuestionBank] = []
+        legacy_rejected = False
+        for cand_row in existing_bank_rows_raw:
+            ok_curr, _err_curr, sum_curr = revalidate_exam_question_row(exam, cand_row)
+            if ok_curr:
+                existing_bank_rows.append(cand_row)
+            else:
+                cand_row.validation_status = "rejected"
+                cand_row.syllabus_topic_verified = False
+                cand_row.validation_summary = sum_curr
+                legacy_rejected = True
+        if legacy_rejected:
+            db.flush()
         valid_by_type: Dict[str, List[QuestionBank]] = defaultdict(list)
         seen_fps: Set[str] = set()
         seen_structural: Set[str] = set()
@@ -696,19 +880,27 @@ def generate_and_prepare_exam_papers(
             round_num = 0
             max_rounds = max(8, total_missing_bank * 3 + 4)
             allowed_topics = list(exam.syllabus_topics or [])
-            allowed_low_blob = " ".join(t.lower() for t in allowed_topics if t)
+            caps = resolve_curriculum_capabilities(allowed_topics)
             coding_hints = [
-                "Focus coding problems on numeric or arithmetic stdin->stdout algorithms.",
-                "Focus coding problems on string parsing and transformation from stdin.",
-                "Focus coding problems on modular functions/loops called cleanly from top-level input()/print().",
+                "Focus coding problems strictly on arithmetic/numeric stdin->stdout using int(input())/float(input()) and print().",
             ]
-            if not allowed_topics or any(k in allowed_low_blob for k in ("list", "array", "collection")):
+            if caps["allow_if"]:
+                coding_hints.append("Focus coding problems on simple decision-making using if / if-elif-else with input().")
+            if caps["allow_for"] or caps["allow_while"]:
+                coding_hints.append(
+                    "Focus coding problems on numeric counting/summation using loops (for/while with range()) — solution MUST actually use a loop, never a formula shortcut."
+                )
+            if caps["allow_strings"]:
+                coding_hints.append("Focus coding problems on string parsing and character traversal using input().")
+            if caps["allow_functions"]:
+                coding_hints.append("Focus coding problems on modular def functions called from top-level input()/print().")
+            if caps["allow_lists"]:
                 coding_hints.append("Focus coding problems on space-separated list processing and filtering from stdin.")
-            if not allowed_topics or any(k in allowed_low_blob for k in ("tuple", "set")):
+            if caps["allow_tuples"] or caps["allow_sets"]:
                 coding_hints.append(
                     "Focus coding problems on tuples or sets constructed from plain space-separated stdin lines (NO Python brackets in stdin, sorted deterministic stdout)."
                 )
-            if not allowed_topics or any(k in allowed_low_blob for k in ("dict", "dictionary", "map", "frequency")):
+            if caps["allow_dicts"]:
                 coding_hints.append(
                     "Focus coding problems on dictionaries/frequency maps built from line-by-line 'key value' stdin (never raw dict literals)."
                 )
@@ -720,19 +912,31 @@ def generate_and_prepare_exam_papers(
             validation_retries_on_provider = 0
             consecutive_zero_saves = 0
             last_retry_feedback = ""
+
+            output_hints = ["Focus output_based snippets strictly on variable tracing and basic expressions from the selected topics."]
+            if caps["allow_if"]:
+                output_hints.append("Focus output_based snippets on conditional branching (if / elif / else) with numeric variables.")
+            if caps["allow_for"] or caps["allow_while"]:
+                output_hints.append("Focus output_based snippets on loop counters and range() iterations using allowed loop constructs.")
+            if caps["allow_lists"]:
+                output_hints.append("Focus output_based snippets on list indexing, slicing, and mutation.")
+            if caps["allow_tuples"] or caps["allow_dicts"]:
+                output_hints.append("Focus output_based snippets on tuple or dictionary operations.")
+            if caps["allow_functions"]:
+                output_hints.append("Focus output_based snippets on function scope, default args, and return values.")
+            if caps["allow_strings"]:
+                output_hints.append("Focus output_based snippets on string formatting and indexing.")
+
+            mcq_hints = [
+                f"Mix conceptual MCQs with simple debugging/code-analysis MCQs restricted strictly to: {', '.join(allowed_topics) or 'Python'}.",
+            ]
+            if caps["allow_for"] or caps["allow_if"] or caps["allow_lists"] or caps["allow_functions"]:
+                mcq_hints.append("Focus MCQs on predicting behavior or spotting bugs using only selected topics.")
+
             focus_hints_by_type = {
                 "coding": tuple(coding_hints),
-                "output_based": (
-                    "Focus output_based snippets on loop counters with conditional continue/break.",
-                    "Focus output_based snippets on list slicing, aliasing, and in-place mutation.",
-                    "Focus output_based snippets on nested loops and tuple/dictionary iteration.",
-                    "Focus output_based snippets on function scope, default args, and return values.",
-                    "Focus output_based snippets on string formatting, indexing, and comprehension edge cases.",
-                ),
-                "mcq": (
-                    "Mix conceptual MCQs with debugging/find-the-error code snippets and complexity questions.",
-                    "Focus MCQs on scenario-based reasoning, scoping bugs, and data structure behavior.",
-                ),
+                "output_based": tuple(output_hints),
+                "mcq": tuple(mcq_hints),
             }
 
             while sum(rem_needed.values()) > 0 and round_num < max_rounds and provider_idx < len(provider_chain):
@@ -1312,6 +1516,8 @@ def generate_and_prepare_exam_papers(
             job.status = "completed"
             job.error_message = None
             exam.papers_ready = True
+            exam.syllabus_snapshot = list(exam.syllabus_topics or [])
+            exam.papers_outdated = False
         else:
             job.status = "partial_failed"
             exam.papers_ready = False
@@ -1368,7 +1574,7 @@ def regenerate_single_student_paper(
         raise ValueError("Cannot regenerate student paper after the student has already started an examination attempt.")
 
     bank_version = int(getattr(exam, "question_bank_version", 1) or 1)
-    rows = (
+    rows_raw = (
         db.query(QuestionBank)
         .filter(
             QuestionBank.exam_id == exam.id,
@@ -1379,8 +1585,14 @@ def regenerate_single_student_paper(
         .all()
     )
     pool_by_type: Dict[str, List[QuestionBank]] = defaultdict(list)
-    for r in rows:
-        pool_by_type[r.question_type].append(r)
+    for r in rows_raw:
+        ok_curr, _err_curr, sum_curr = revalidate_exam_question_row(exam, r)
+        if ok_curr:
+            pool_by_type[r.question_type].append(r)
+        else:
+            r.validation_status = "rejected"
+            r.syllabus_topic_verified = False
+            r.validation_summary = sum_curr
 
     usage_counts: Dict[str, int] = defaultdict(int)
     seen_sigs: Set[Tuple[str, ...]] = set()

@@ -192,6 +192,7 @@ export const AdminExamsPage: React.FC = () => {
   const [genStatus, setGenStatus] = useState<any>(null);
   const [genLogs, setGenLogs] = useState<any[]>([]);
   const [questionBank, setQuestionBank] = useState<any[]>([]);
+  const [complianceReport, setComplianceReport] = useState<any>(null);
   const [studentPapers, setStudentPapers] = useState<any[]>([]);
   const [previewPaper, setPreviewPaper] = useState<any>(null);
   const [triggeringGen, setTriggeringGen] = useState(false);
@@ -608,8 +609,12 @@ export const AdminExamsPage: React.FC = () => {
           const data = await apiRequest<any>(`/admin/exams/${exam.id}/assignments`);
           setAssignmentsData({ exam, ...data });
         } else if (tab === 'bank') {
-          const rows = await apiRequest<any[]>(`/admin/exams/${exam.id}/question-bank`);
+          const [rows, comp] = await Promise.all([
+            apiRequest<any[]>(`/admin/exams/${exam.id}/question-bank`),
+            apiRequest<any>(`/admin/exams/${exam.id}/compliance-report`).catch(() => null),
+          ]);
           setQuestionBank(Array.isArray(rows) ? rows : []);
+          if (comp) setComplianceReport(comp);
         } else if (tab === 'papers') {
           const rows = await apiRequest<any[]>(`/admin/exams/${exam.id}/papers`);
           setStudentPapers(Array.isArray(rows) ? rows : []);
@@ -619,6 +624,7 @@ export const AdminExamsPage: React.FC = () => {
             apiRequest<any[]>(`/admin/exams/${exam.id}/generation-logs`).catch(() => []),
           ]);
           setGenStatus(st);
+          if (st?.compliance_report) setComplianceReport(st.compliance_report);
           setGenLogs(Array.isArray(logs) ? logs : []);
         } else if (tab === 'codes') {
           await fetchExamCodes(exam);
@@ -647,13 +653,20 @@ export const AdminExamsPage: React.FC = () => {
     setCodesData(null);
     setGenStatus(null);
     setQuestionBank([]);
+    setComplianceReport(null);
     setStudentPapers([]);
     setAssignmentsData(null);
     setStatsData(null);
     await Promise.all([
       fetchExamCodes(exam),
       apiRequest<any>(`/admin/exams/${exam.id}/generation-status`)
-        .then((st) => setGenStatus(st))
+        .then((st) => {
+          setGenStatus(st);
+          if (st?.compliance_report) setComplianceReport(st.compliance_report);
+        })
+        .catch(() => null),
+      apiRequest<any>(`/admin/exams/${exam.id}/compliance-report`)
+        .then((comp) => setComplianceReport(comp))
         .catch(() => null),
       initialTab !== 'config' && initialTab !== 'codes' && initialTab !== 'progress'
         ? fetchWorkspaceSection(exam, initialTab)
@@ -1990,7 +2003,8 @@ export const AdminExamsPage: React.FC = () => {
           viewExam && viewExam.status === 'draft' ? (
             <button
               type="button"
-              disabled={!genStatus?.papers_ready && !viewExam.papers_ready}
+              disabled={(!genStatus?.papers_ready && !viewExam.papers_ready) || Boolean(complianceReport?.publish_blocked)}
+              title={complianceReport?.publish_block_reason || 'Publish exam after papers pass syllabus compliance'}
               onClick={() => transitionStatus(viewExam, 'scheduled')}
               className="rounded-xl bg-indigo-600 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
             >
@@ -2168,12 +2182,57 @@ export const AdminExamsPage: React.FC = () => {
               </div>
             )}
 
-            {/* Section 3: Question Bank Preview, Edit, Reorder & Regenerate */}
+            {/* Section 3: Question Bank Preview, Compliance Report, Edit, Reorder & Regenerate */}
             {activeTab === 'bank' && (
               <div className="space-y-3">
+                {complianceReport && (
+                  <div className={`rounded-xl border p-4 text-xs space-y-2 ${
+                    complianceReport.publish_blocked
+                      ? 'border-rose-200 bg-rose-50/70 dark:bg-rose-950/30 dark:border-rose-900'
+                      : 'border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/30 dark:border-emerald-900'
+                  }`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        Syllabus Compliance Report
+                      </span>
+                      <span className={`px-2.5 py-0.5 rounded-full font-bold uppercase ${
+                        complianceReport.publish_blocked ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
+                      }`}>
+                        {complianceReport.publish_blocked ? 'Publish Blocked' : 'Ready to Publish'}
+                      </span>
+                    </div>
+                    <div className="text-slate-700 dark:text-slate-300">
+                      <strong>Selected Syllabus Topics:</strong>{' '}
+                      {(complianceReport.selected_syllabus_topics || []).join(', ') || 'None'}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 p-2 border border-slate-200 dark:border-slate-700">
+                        <div className="text-[11px] text-slate-500">Generated Questions</div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white">{complianceReport.total_generated}</div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 p-2 border border-emerald-200">
+                        <div className="text-[11px] text-emerald-700">Curriculum Validated</div>
+                        <div className="text-sm font-bold text-emerald-700">{complianceReport.curriculum_validated}</div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 p-2 border border-rose-200">
+                        <div className="text-[11px] text-rose-700">Rejected</div>
+                        <div className="text-sm font-bold text-rose-700">{complianceReport.rejected}</div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/60 p-2 border border-amber-200">
+                        <div className="text-[11px] text-amber-700">Needs Review</div>
+                        <div className="text-sm font-bold text-amber-700">{complianceReport.needs_review}</div>
+                      </div>
+                    </div>
+                    {complianceReport.publish_block_reason && (
+                      <div className="text-rose-700 dark:text-rose-300 font-semibold">
+                        {complianceReport.publish_block_reason}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="flex justify-between items-center text-xs">
                   <span className="font-bold text-slate-700 dark:text-slate-200">
-                    Validated Question Bank ({questionBank.length} question(s))
+                    Question Bank ({questionBank.length} question(s))
                   </span>
                   <button
                     type="button"
@@ -2189,16 +2248,33 @@ export const AdminExamsPage: React.FC = () => {
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {questionBank.map((q: any, idx: number) => (
-                      <div key={q.id} className="rounded-xl border border-slate-200 dark:border-slate-700 p-4 text-xs space-y-2">
+                    {questionBank.map((q: any, idx: number) => {
+                      const isCompliant = q.validation_status === 'valid' && q.validation_summary?.curriculum_compatible !== false;
+                      const isRejected = q.validation_status === 'rejected' || q.validation_summary?.status === 'rejected';
+                      return (
+                      <div key={q.id} className={`rounded-xl border p-4 text-xs space-y-2 ${
+                        isRejected
+                          ? 'border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}>
                         <div className="flex flex-wrap justify-between items-center gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-bold">Q{idx + 1}</span>
                             <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold uppercase">{q.question_type}</span>
                             <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 capitalize">{q.difficulty}</span>
-                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                              Curriculum Validated
-                            </span>
+                            {isCompliant ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                                Curriculum Validated
+                              </span>
+                            ) : isRejected ? (
+                              <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-bold">
+                                Rejected
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 font-bold">
+                                Needs Review
+                              </span>
+                            )}
                             <span className="text-slate-500">{q.topic} • {q.marks} marks • Used in {q.paper_usage_count} paper(s)</span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -2247,6 +2323,11 @@ export const AdminExamsPage: React.FC = () => {
                           </div>
                         </div>
                         <p className="font-medium text-slate-900 dark:text-white whitespace-pre-wrap">{q.question_text}</p>
+                        {!isCompliant && q.validation_summary?.notes && (
+                          <div className="rounded-lg border border-rose-200 bg-rose-50 text-rose-800 px-3 py-2 font-medium">
+                            {q.validation_summary.notes}
+                          </div>
+                        )}
                         {q.code_snippet && (
                           <pre className="rounded-lg bg-slate-900 text-slate-100 p-2.5 font-mono overflow-x-auto">{q.code_snippet}</pre>
                         )}
@@ -2270,7 +2351,8 @@ export const AdminExamsPage: React.FC = () => {
                           </details>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

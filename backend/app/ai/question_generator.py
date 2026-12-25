@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from app.ai.curriculum import (
     build_curriculum_prompt_block,
+    is_strict_curriculum_topics,
     validate_question_curriculum_and_difficulty,
 )
 from app.code_execution.sandbox import execute_python_code
@@ -1338,18 +1339,10 @@ def validate_generated_questions(
     language: str = "python",
 ) -> Any:
     """Validate structured AI JSON output via Pydantic QuestionCreate + AST + Python sandbox verification."""
-    _checklist_markers = {
-        "Print Statements", "Data Types", "Type Casting", "Input and Output", "Operators",
-        "if", "if-else", "if-elif-else", "Nested if", "Logical Operators", "Comparison Operators",
-        "for loop", "while loop", "range()", "break", "continue", "Nested loops",
-        "Function Basics", "Parameters", "Arguments", "Return Statements",
-        "File Handling", "Exception Handling", "List Comprehension", "Lambda",
-        "map()", "filter()", "enumerate()", "zip()",
-    }
     enforce_curr = (
         bool(strict_curriculum)
         if strict_curriculum is not None
-        else any(t in _checklist_markers for t in (allowed_topics or []))
+        else is_strict_curriculum_topics(allowed_topics)
     )
     items = raw_payload.get("questions")
     if not isinstance(items, list) or not items:
@@ -1418,10 +1411,14 @@ def validate_generated_questions(
                     language=language or "python",
                     selected_topics=allowed_topics,
                     difficulty=q.difficulty,
+                    question_type=q.question_type,
+                    question_text=q.question_text,
+                    topic=q.topic,
                     code_snippet=q.code_snippet,
                     reference_solution=q.reference_solution,
                     starter_code=q.starter_code,
                     input_format=q.input_description or "",
+                    output_format=q.output_description or "",
                     test_cases=[
                         *[tc.model_dump() for tc in q.public_test_cases],
                         *[tc.model_dump() for tc in q.hidden_test_cases],

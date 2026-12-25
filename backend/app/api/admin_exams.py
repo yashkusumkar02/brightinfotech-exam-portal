@@ -71,8 +71,10 @@ from app.services.code_distribution import (
 from app.services.paper_generation_service import (
     compute_question_bank_readiness,
     compute_shared_bank_targets,
+    evaluate_exam_syllabus_compliance,
     generate_and_prepare_exam_papers,
     regenerate_single_student_paper,
+    revalidate_exam_question_row,
 )
 from app.services.proctoring_analyzer import (
     build_exam_report_excel,
@@ -220,6 +222,8 @@ def _serialize_exam(db: Session, exam: Exam) -> ExamOut:
         proctoring_enabled_student_ids=proc_enabled_sids,
         proctoring_disabled_student_ids=proc_disabled_sids,
         syllabus_topics=exam.syllabus_topics or [],
+        syllabus_snapshot=list(getattr(exam, "syllabus_snapshot", None) or exam.syllabus_topics or []),
+        papers_outdated=bool(getattr(exam, "papers_outdated", False)),
         has_syllabus_document=bool(exam.syllabus_text and exam.syllabus_text.strip()),
         exam_date=exam.exam_date,
         start_time=exam.start_time,
@@ -524,6 +528,8 @@ def create_exam(
         batch_id=primary_batch_id,
         batch_ids=merged_batch_ids,
         syllabus_topics=cleaned_topics,
+        syllabus_snapshot=list(cleaned_topics),
+        papers_outdated=False,
         syllabus_text=payload.syllabus_text.strip() if payload.syllabus_text else None,
         exam_date=payload.exam_date,
         start_time=payload.start_time,
@@ -640,6 +646,8 @@ def update_exam(
     if not exam:
         raise HTTPException(status_code=404, detail="Exam not found.")
 
+    prev_topics = list(exam.syllabus_topics or [])
+    prev_lang = getattr(exam, "coding_language", "python") or "python"
     data = payload.model_dump(exclude_unset=True)
     if exam.status in ("live", "active", "completed"):
         allowed_live_fields = {"results_released", "status", "end_time", "exam_date", "start_time"}
@@ -690,11 +698,29 @@ def update_exam(
         end_time=exam.end_time,
         duration_minutes=exam.duration_minutes,
     )
-    if any(
-        k in data
-        for k in ("mcq_count", "output_count", "coding_count", "syllabus_topics", "syllabus_text", "difficulty", "total_marks")
-    ):
+    syllabus_or_paper_changed = (
+        ("syllabus_topics" in data and list(exam.syllabus_topics or []) != prev_topics)
+        or ("coding_language" in data and (getattr(exam, "coding_language", "python") or "python") != prev_lang)
+        or any(
+            k in data
+            for k in ("mcq_count", "output_count", "coding_count", "syllabus_text", "difficulty", "total_marks")
+        )
+    )
+    if syllabus_or_paper_changed:
         exam.papers_ready = False
+        exam.papers_outdated = True
+        has_started_attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam.id).count() > 0
+        if not has_started_attempts:
+            for p in (
+                db.query(StudentExamPaper)
+                .filter(StudentExamPaper.exam_id == exam.id, StudentExamPaper.is_active.is_(True))
+                .all()
+            ):
+                p.is_active = False
+                if p.status == "ready":
+                    p.status = "outdated"
+        db.flush()
+        evaluate_exam_syllabus_compliance(db, exam, persist=True)
 
     if student_ids is not None or excluded_student_ids is not None or proctoring_student_ids is not None or "batch_id" in data or batch_ids_in is not None:
         assigned_cnt = _sync_exam_assignments(
@@ -893,11 +919,13 @@ def transition_exam_status(
             .filter(Student.id.in_(assigned_sids), Student.is_active.is_(True))
             .all()
         )
+        bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
         ready_papers = {
             p.student_id: p
             for p in db.query(StudentExamPaper)
             .filter(
                 StudentExamPaper.exam_id == exam.id,
+                StudentExamPaper.question_bank_version == bank_ver,
                 StudentExamPaper.is_active.is_(True),
                 StudentExamPaper.status == "ready",
             )
@@ -914,6 +942,12 @@ def transition_exam_status(
             raise HTTPException(
                 status_code=400,
                 detail=f"Cannot publish examination until all assigned students have pre-generated question papers. Missing/incomplete papers for {len(missing_students)} student(s): {sample}{more}. Click 'Generate Question Papers' first.",
+            )
+        compliance = evaluate_exam_syllabus_compliance(db, exam, persist=True)
+        if compliance["publish_blocked"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot publish examination: {compliance['publish_block_reason']}",
             )
         ready_papers_cnt = len(ready_papers)
         exam.papers_ready = True
@@ -1342,6 +1376,7 @@ def get_exam_generation_status(
         num_students=len(active_students),
         reserve_ratio=float(getattr(exam, "paper_reserve_ratio", 1.5) or 1.5),
     )
+    compliance = evaluate_exam_syllabus_compliance(db, exam, persist=True)
 
     if latest_job:
         if latest_job.status == "running":
@@ -1379,6 +1414,7 @@ def get_exam_generation_status(
         out["live_assigned_students"] = len(active_students)
         out["bank_targets"] = targets
         out["readiness"] = readiness
+        out["compliance_report"] = compliance
         return out
 
     return {
@@ -1413,6 +1449,7 @@ def get_exam_generation_status(
         "live_assigned_students": len(active_students),
         "bank_targets": targets,
         "readiness": readiness,
+        "compliance_report": compliance,
     }
 
 
@@ -1456,19 +1493,34 @@ def get_exam_generation_logs(
     ]
 
 
+@router.get("/exams/{exam_id}/compliance-report")
+def get_exam_compliance_report(
+    exam_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return full pre-publish Syllabus Compliance Report (audits bank + papers against latest syllabus)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    return evaluate_exam_syllabus_compliance(db, exam, persist=True)
+
+
 @router.get("/exams/{exam_id}/question-bank")
 def get_exam_question_bank(
     exam_id: str,
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """Admin-only preview of shared Question Bank for an examination (including answers & reference solutions)."""
+    """Admin-only preview of shared Question Bank for an examination (re-validated live against latest syllabus)."""
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
     if not exam:
         raise HTTPException(status_code=404, detail="Exam not found.")
+    evaluate_exam_syllabus_compliance(db, exam, persist=True)
+    bank_ver = int(getattr(exam, "question_bank_version", 1) or 1)
     rows = (
         db.query(QuestionBank)
-        .filter(QuestionBank.exam_id == exam.id)
+        .filter(QuestionBank.exam_id == exam.id, QuestionBank.question_bank_version == bank_ver)
         .order_by(QuestionBank.sort_order.asc(), QuestionBank.question_type.asc(), QuestionBank.created_at.asc())
         .all()
     )
@@ -1525,6 +1577,8 @@ def update_exam_bank_question(
     if db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).count() > 0:
         raise HTTPException(status_code=400, detail="Cannot edit exam questions after student attempts have started.")
 
+    prev_topics = list(exam.syllabus_topics or [])
+    prev_lang = getattr(exam, "coding_language", "python") or "python"
     data = payload.model_dump(exclude_unset=True)
     for k in ("public_test_cases", "hidden_test_cases"):
         if k in data and data[k] is not None:
@@ -1551,10 +1605,14 @@ def update_exam_bank_question(
         language=getattr(exam, "coding_language", "python") or "python",
         selected_topics=list(exam.syllabus_topics or []),
         difficulty=q.difficulty,
+        question_type=q.question_type,
+        question_text=q.question_text,
+        topic=q.topic,
         code_snippet=q.code_snippet,
         reference_solution=q.reference_solution,
         starter_code=q.starter_code,
         input_format=q.input_description or "",
+        output_format=q.output_description or "",
         test_cases=[*(q.public_test_cases or []), *(q.hidden_test_cases or [])],
     )
     if not curr_ok and exam.syllabus_topics:
@@ -1572,6 +1630,8 @@ def update_exam_bank_question(
     q.validation_summary = summary
     q.question_fingerprint = compute_question_fingerprint(q.question_text, q.code_snippet)
     q.validation_status = "valid"
+    q.syllabus_topic_verified = True
+    q.is_approved = True
     db.add(SecurityAuditLog(
         actor_role="admin",
         actor_id=admin.id,
@@ -1669,16 +1729,27 @@ def regenerate_bank_question(
         raise HTTPException(status_code=503, detail="No enabled AI provider available to regenerate this question.")
 
     qt = q.question_type if q.question_type in ("mcq", "output_based", "coding") else "mcq"
+    latest_topics = list(exam.syllabus_topics or [])
+    exam_enabled_types = {
+        t for t, c in (
+            ("mcq", getattr(exam, "mcq_count", 0)),
+            ("output_based", getattr(exam, "output_count", 0)),
+            ("coding", getattr(exam, "coding_count", 0)),
+        )
+        if int(c or 0) > 0
+    } | {qt}
     req = AIGenerateRequest(
         course_name=exam.course_name,
-        completed_topics=exam.syllabus_topics or [q.topic],
+        coding_language=getattr(exam, "coding_language", "python") or "python",
+        completed_topics=latest_topics or [q.topic],
+        strict_curriculum=bool(latest_topics),
         syllabus_text=exam.syllabus_text,
         difficulty=q.difficulty if q.difficulty in ("easy", "medium", "hard") else "medium",
         mcq_count=1 if qt == "mcq" else 0,
         output_count=1 if qt == "output_based" else 0,
         coding_count=1 if qt == "coding" else 0,
         total_marks=q.marks,
-        additional_instructions=f"Generate one fresh replacement question on topic '{q.topic}'. Avoid repeating: {q.question_text[:80]}",
+        additional_instructions=f"Generate one fresh replacement question strictly aligned with latest syllabus ({', '.join(latest_topics) or q.topic}). Avoid repeating: {q.question_text[:80]}",
     )
 
     last_err = ""
@@ -1691,14 +1762,36 @@ def regenerate_bank_question(
                 model_override=_resolve_model_for_provider(prov_cfg["provider"], prov_cfg.get("model") or ""),
                 base_url_override=prov_cfg.get("base_url") or "",
                 avoid_stems=[q.question_text],
-                strict=False,
-                allowed_topics=list(exam.syllabus_topics or []),
-                allowed_types={qt},
+                strict=True,
+                allowed_topics=latest_topics,
+                allowed_types=exam_enabled_types,
             )
             matching = [cand for cand in res["questions"] if cand.get("question_type") == qt]
             if not matching:
                 raise ValueError(f"Provider did not return a replacement '{qt}' question.")
             item = matching[0]
+
+            # Explicit Stage A-H curriculum & code validation before updating QuestionBank
+            curr_ok, curr_err, curr_summary = validate_question_curriculum_and_difficulty(
+                language=getattr(exam, "coding_language", "python") or "python",
+                selected_topics=latest_topics,
+                difficulty=q.difficulty if q.difficulty in ("easy", "medium", "hard") else "medium",
+                question_type=qt,
+                question_text=item["question_text"],
+                topic=item.get("topic") or q.topic,
+                code_snippet=item.get("code_snippet"),
+                reference_solution=item.get("reference_solution"),
+                starter_code=item.get("starter_code"),
+                input_format=item.get("input_description") or "",
+                output_format=item.get("output_description") or "",
+                test_cases=[
+                    *(item.get("public_test_cases") or []),
+                    *(item.get("hidden_test_cases") or []),
+                ],
+            )
+            if not curr_ok:
+                raise ValueError(f"Regenerated question failed syllabus compliance: {curr_err}")
+
             q.topic = item.get("topic") or q.topic
             q.question_text = item["question_text"]
             q.code_snippet = item.get("code_snippet")
@@ -1713,7 +1806,11 @@ def regenerate_bank_question(
             q.public_test_cases = list(item.get("public_test_cases") or [])
             q.hidden_test_cases = list(item.get("hidden_test_cases") or [])
             q.question_fingerprint = compute_question_fingerprint(q.question_text, q.code_snippet)
+            q.question_bank_version = int(getattr(exam, "question_bank_version", 1) or 1)
             q.validation_status = "valid"
+            q.syllabus_topic_verified = True
+            q.validation_summary = curr_summary
+            q.is_approved = True
             db.add(ExamGenerationLog(
                 exam_id=exam.id,
                 provider=prov_cfg["provider"],

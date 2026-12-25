@@ -96,6 +96,8 @@ class Exam(Base):
     batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True)
     batch_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     syllabus_topics: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    syllabus_snapshot: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    papers_outdated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     syllabus_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     exam_date: Mapped[date] = mapped_column(Date, nullable=False)
     start_time: Mapped[time] = mapped_column(Time, nullable=False)
