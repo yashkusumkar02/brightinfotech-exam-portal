@@ -12,6 +12,7 @@ import {
   Plus,
   Search,
   Send,
+  Sparkles,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -140,7 +141,22 @@ export const AdminPracticePage: React.FC = () => {
   const [questions, setQuestions] = useState<PracticeQuestionSummary[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
+  const [aiProviders, setAiProviders] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiForm, setAiForm] = useState({
+    count: 3,
+    topic: 'Mixed',
+    difficulty: 'easy' as 'easy' | 'medium' | 'hard' | 'mixed',
+    instructions: '',
+    provider_override: '',
+    status: 'published' as 'draft' | 'published',
+    assign_all: true,
+    batch_ids: [] as string[],
+    student_ids: [] as string[],
+  });
 
   const [search, setSearch] = useState('');
   const [topicFilter, setTopicFilter] = useState('');
@@ -176,14 +192,16 @@ export const AdminPracticePage: React.FC = () => {
       if (statusFilter) qs.set('status', statusFilter);
       if (search.trim()) qs.set('search', search.trim());
 
-      const [qRows, bRows, sRows] = await Promise.all([
+      const [qRows, bRows, sRows, pRows] = await Promise.all([
         apiRequest<PracticeQuestionSummary[]>(`/admin/practice/questions?${qs.toString()}`),
         apiRequest<Batch[]>('/admin/batches').catch(() => []),
         apiRequest<Student[]>('/admin/students').catch(() => []),
+        apiRequest<any[]>('/admin/ai-providers').catch(() => []),
       ]);
       setQuestions(Array.isArray(qRows) ? qRows : []);
       setBatches(Array.isArray(bRows) ? bRows : []);
       setStudents(Array.isArray(sRows) ? sRows : []);
+      setAiProviders(Array.isArray(pRows) ? pRows : []);
     } catch (err: any) {
       showToast(err.message || 'Failed to load practice questions', 'error');
     } finally {
@@ -375,6 +393,68 @@ export const AdminPracticePage: React.FC = () => {
     }));
   };
 
+  const toggleAiBatch = (bid: string, checked?: boolean) => {
+    setAiForm((f) => {
+      const nextChecked = checked !== undefined ? checked : !f.batch_ids.includes(bid);
+      const batchStudentIds = activeStudentsList
+        .filter((s) => (s.batches || []).some((b) => b.id === bid))
+        .map((s) => s.id);
+      if (nextChecked) {
+        return {
+          ...f,
+          batch_ids: Array.from(new Set([...f.batch_ids, bid])),
+          student_ids: Array.from(new Set([...f.student_ids, ...batchStudentIds])),
+        };
+      }
+      const nextBatches = f.batch_ids.filter((id) => id !== bid);
+      const stillInOtherBatch = new Set(
+        activeStudentsList
+          .filter((s) => (s.batches || []).some((b) => nextBatches.includes(b.id)))
+          .map((s) => s.id),
+      );
+      return {
+        ...f,
+        batch_ids: nextBatches,
+        student_ids: f.student_ids.filter((id) => !batchStudentIds.includes(id) || stillInOtherBatch.has(id)),
+      };
+    });
+  };
+
+  const handleAiGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aiForm.assign_all && aiForm.batch_ids.length === 0 && aiForm.student_ids.length === 0) {
+      showToast('Select "All Active Students" or pick at least one batch/student.', 'error');
+      return;
+    }
+    setAiGenerating(true);
+    try {
+      const res = await apiRequest<any>('/admin/practice/questions/ai-generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          count: Math.max(1, Math.min(15, Number(aiForm.count) || 3)),
+          topic: aiForm.topic,
+          difficulty: aiForm.difficulty,
+          instructions: aiForm.instructions,
+          provider_override: aiForm.provider_override || null,
+          status: aiForm.status,
+          assign_all: aiForm.assign_all,
+          batch_ids: aiForm.assign_all ? [] : aiForm.batch_ids,
+          student_ids: aiForm.assign_all ? [] : aiForm.student_ids,
+        }),
+      });
+      showToast(
+        `Generated ${res.generated_count}/${res.requested_count} verified practice question(s) via ${res.provider_used} (${res.model_used}).`,
+        'success',
+      );
+      setShowAiModal(false);
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'AI practice question generation failed.', 'error');
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
   const activeStudentsInSelectedBatchesCount = activeStudentsList.filter((s) =>
     (s.batches || []).some((b) => form.batch_ids.includes(b.id)),
   ).length;
@@ -423,6 +503,14 @@ export const AdminPracticePage: React.FC = () => {
               <BarChart3 className="w-3.5 h-3.5" /> Practice Analytics
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAiModal(true)}
+            className="inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white px-4 py-2 text-sm font-semibold shadow-sm"
+          >
+            <Sparkles className="w-4 h-4 text-orange-400" /> AI Generate Questions
+          </button>
 
           <button
             type="button"
@@ -1257,6 +1345,202 @@ export const AdminPracticePage: React.FC = () => {
             )}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={showAiModal}
+        onClose={() => !aiGenerating && setShowAiModal(false)}
+        title="AI Generate Practice Questions"
+        subtitle="Uses your configured Exam AI Providers & automatically verifies every test case in Python sandbox."
+        size="lg"
+        onSubmit={handleAiGenerate}
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={aiGenerating}
+              onClick={() => setShowAiModal(false)}
+              className="px-4 py-2 rounded-xl border border-neutral-300 text-sm disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={aiGenerating}
+              className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-sm font-semibold disabled:opacity-60"
+            >
+              <Sparkles className="w-4 h-4" />
+              {aiGenerating ? 'Generating & Verifying Test Cases...' : `Generate ${aiForm.count} Question(s)`}
+            </button>
+          </>
+        }
+      >
+        {(() => {
+          const enabledProviders = aiProviders.filter((p) => p.is_enabled && p.api_key_present);
+          const primaryProv = enabledProviders.find((p) => p.role === 'primary') || enabledProviders[0];
+          return (
+            <div className="space-y-4">
+              <div
+                className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  enabledProviders.length > 0
+                    ? 'bg-orange-50/70 border-orange-200 text-neutral-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <div>
+                  {enabledProviders.length > 0 ? (
+                    <>
+                      <span className="font-bold text-orange-700">Active AI Engine:</span>{' '}
+                      {primaryProv?.display_name || primaryProv?.provider} (
+                      <span className="font-mono">{primaryProv?.model_name}</span>)
+                      {enabledProviders.length > 1 && ` + ${enabledProviders.length - 1} failover provider(s)`}
+                    </>
+                  ) : (
+                    <span>
+                      No enabled AI provider found. Configure an API key in{' '}
+                      <strong>System Settings → AI Providers</strong> first.
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] font-semibold text-neutral-500">Shared with Exam AI Engine</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">How Many Questions *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    required
+                    value={aiForm.count}
+                    onChange={(e) => setAiForm({ ...aiForm, count: Math.max(1, Math.min(15, Number(e.target.value) || 1)) })}
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm font-semibold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1">Topic</label>
+                  <select
+                    value={aiForm.topic}
+                    onChange={(e) => setAiForm({ ...aiForm, topic: e.target.value })}
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                  >
+                    <option value="Mixed">Mixed (Auto Topics)</option>
+                    {PRACTICE_TOPICS.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1">Difficulty</label>
+                  <select
+                    value={aiForm.difficulty}
+                    onChange={(e) => setAiForm({ ...aiForm, difficulty: e.target.value as any })}
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                  >
+                    <option value="easy">Easy (Beginner-Friendly)</option>
+                    <option value="medium">Medium</option>
+                    <option value="hard">Hard</option>
+                    <option value="mixed">Mixed (Easy + Medium + Hard)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1">Publish Status</label>
+                  <select
+                    value={aiForm.status}
+                    onChange={(e) => setAiForm({ ...aiForm, status: e.target.value as any })}
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                  >
+                    <option value="published">Publish Immediately</option>
+                    <option value="draft">Save as Draft (Review First)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">AI Provider Override (Optional)</label>
+                  <select
+                    value={aiForm.provider_override}
+                    onChange={(e) => setAiForm({ ...aiForm, provider_override: e.target.value })}
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                  >
+                    <option value="">Auto Failover Chain (Primary → Fallback)</option>
+                    {enabledProviders.map((p) => (
+                      <option key={p.provider} value={p.provider}>
+                        {p.display_name} ({p.model_name})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1">Custom Topic Focus / Notes (Optional)</label>
+                  <input
+                    value={aiForm.instructions}
+                    onChange={(e) => setAiForm({ ...aiForm, instructions: e.target.value })}
+                    placeholder="e.g. Beginner loops & even/odd problems with simple stdin"
+                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Assignment Target (Defaults to All Active Students) */}
+              <div className="space-y-2.5 border border-neutral-200 rounded-xl p-3.5 bg-neutral-50/70">
+                <div className="text-xs font-bold uppercase text-neutral-700">
+                  Assign Generated Questions To Active Students
+                </div>
+                <label className="flex items-center gap-2 text-xs font-semibold text-neutral-800 cursor-pointer bg-white border border-neutral-200 rounded-lg px-3 py-2">
+                  <input
+                    type="checkbox"
+                    checked={aiForm.assign_all}
+                    onChange={(e) => setAiForm({ ...aiForm, assign_all: e.target.checked })}
+                  />
+                  Assign same questions to All Active Students ({activeStudentsList.length})
+                </label>
+
+                {!aiForm.assign_all && (
+                  <div className="space-y-2 pt-1">
+                    <div className="text-[11px] font-semibold text-neutral-600">Select Batch(es)</div>
+                    <div className="flex flex-wrap gap-2">
+                      {batches.map((b) => {
+                        const checked = aiForm.batch_ids.includes(b.id);
+                        const activeCnt = activeStudentsList.filter((s) =>
+                          (s.batches || []).some((sb) => sb.id === b.id),
+                        ).length;
+                        return (
+                          <label
+                            key={b.id}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
+                              checked
+                                ? 'border-orange-500 bg-orange-50 text-orange-800 font-semibold'
+                                : 'border-neutral-200 bg-white text-neutral-700'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => toggleAiBatch(b.id, e.target.checked)}
+                            />
+                            <span>
+                              {b.name} ({activeCnt} active)
+                            </span>
+                          </label>
+                        );
+                      })}
+                      {batches.length === 0 && <span className="text-xs text-neutral-400">No batches available.</span>}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
 
       <ConfirmDialog

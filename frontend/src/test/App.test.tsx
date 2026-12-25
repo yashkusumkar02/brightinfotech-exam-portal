@@ -1997,4 +1997,86 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     expect(screen.getByText('Active Student')).toBeInTheDocument();
     expect(screen.queryByText('Inactive Student')).not.toBeInTheDocument();
   });
+
+  it('allows Admin to trigger AI Practice Question Generation reusing configured Exam AI Providers', async () => {
+    localStorage.setItem('bit_token', 'fake-admin-jwt');
+    localStorage.setItem('bit_role', 'admin');
+    let aiBody: any = null;
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
+      if (url.includes('/auth/admin/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'adm-1', email: 'admin@brightinfotech.com', full_name: 'Admin' }),
+        });
+      }
+      if (url.includes('/admin/practice/questions/ai-generate') && opts?.method === 'POST') {
+        aiBody = JSON.parse(String(opts.body || '{}'));
+        return Promise.resolve({
+          ok: true,
+          status: 201,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            generated_count: 3,
+            requested_count: 3,
+            provider_used: 'openrouter',
+            model_used: 'openai/gpt-4o-mini',
+            questions: [],
+          }),
+        });
+      }
+      if (url.includes('/admin/practice/questions')) {
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+      }
+      if (url.includes('/admin/ai-providers')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [
+            {
+              id: 1,
+              provider: 'openrouter',
+              display_name: 'OpenRouter',
+              is_enabled: true,
+              role: 'primary',
+              model_name: 'openai/gpt-4o-mini',
+              api_key_present: true,
+            },
+          ],
+        });
+      }
+      if (url.includes('/admin/batches')) {
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+      }
+      if (url.includes('/admin/students')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [
+            { id: 's1', student_code: 'BIT-01', username: 'stu1', email: 's1@example.com', full_name: 'Student One', is_active: true, batches: [], created_at: new Date().toISOString() },
+          ],
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) });
+    }) as any;
+
+    renderWithRoute('/admin/practice');
+    expect((await screen.findAllByText('Practice Management')).length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByRole('button', { name: /AI Generate Questions/i }));
+    expect(await screen.findByText(/AI Generate Practice Questions/i)).toBeInTheDocument();
+    expect(screen.getByText(/Shared with Exam AI Engine/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/openai\/gpt-4o-mini/i).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate 3 Question\(s\)/i }));
+    await waitFor(() => {
+      expect(aiBody).not.toBeNull();
+    });
+    expect(aiBody.count).toBe(3);
+    expect(aiBody.difficulty).toBe('easy');
+    expect(aiBody.assign_all).toBe(true);
+  });
 });

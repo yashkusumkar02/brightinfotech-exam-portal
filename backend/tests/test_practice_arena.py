@@ -1,7 +1,9 @@
 """End-to-end backend tests for DRISHTI Practice Arena (Admin, Batch Assignments, Sandbox Execution, Hints, Analytics & Isolation)."""
 
+import json
 import os
 import sys
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -251,3 +253,107 @@ def test_practice_arena_end_to_end_visibility_execution_and_analytics():
     assert unpub.status_code == 200
     assert unpub.json()["status"] == "draft"
     assert client.get(f"/api/v1/student/practice/questions/{q_id}", headers=hdr_a).status_code == 403
+
+
+def test_practice_ai_generation_reuses_exam_providers_verifies_sandbox_and_assigns(monkeypatch):
+    admin_hdrs = _admin_headers()
+
+    # Configure OpenRouter via existing exam AI provider endpoint (reused by Practice Arena)
+    put_prov = client.put(
+        "/api/v1/admin/ai-providers/openrouter",
+        headers=admin_hdrs,
+        json={
+            "is_enabled": True,
+            "role": "primary",
+            "model_name": "openai/gpt-4o-mini",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-or-test-practice-12345",
+        },
+    )
+    assert put_prov.status_code == 200, put_prov.text
+
+    # Mock LLM call returning 1 broken test-case question + 2 valid beginner questions
+    mock_payload = {
+        "questions": [
+            {
+                "title": "Broken Output Mismatch Challenge",
+                "topic": "Variables",
+                "difficulty": "easy",
+                "description": "This broken challenge should be rejected by sandbox verification.",
+                "starter_code": "# Write your Python solution here\n",
+                "hints": ["Hint A"],
+                "reference_solution": "print(int(input()) * 2)",
+                "test_cases": [
+                    {"input_data": "5", "expected_output": "999", "is_hidden": False},
+                ],
+            },
+            {
+                "title": "Square a Positive Integer",
+                "topic": "Operators",
+                "difficulty": "easy",
+                "description": "Read an integer n and print its square.",
+                "input_format": "Single integer n",
+                "output_format": "Square of n",
+                "constraints": "1 <= n <= 1000",
+                "example_input": "6",
+                "example_output": "36",
+                "explanation": "6 * 6 = 36",
+                "starter_code": "n = int(input())\nprint(n ** 2)",  # Intentional leak to test sanitization!
+                "hints": ["Use n * n or n ** 2."],
+                "reference_solution": "n = int(input())\nprint(n ** 2)",
+                "test_cases": [
+                    {"input_data": "6", "expected_output": "36", "is_hidden": False},
+                    {"input_data": "9", "expected_output": "81", "is_hidden": True},
+                ],
+            },
+            {
+                "title": "Sum 1 to N Loop",
+                "topic": "Loops",
+                "difficulty": "easy",
+                "description": "Read integer n and print sum of numbers from 1 to n.",
+                "input_format": "Single integer n",
+                "output_format": "Sum from 1 to n",
+                "constraints": "1 <= n <= 500",
+                "example_input": "4",
+                "example_output": "10",
+                "explanation": "1+2+3+4 = 10",
+                "starter_code": "# Write your Python solution here\n",
+                "hints": ["Use range(1, n + 1) inside a loop."],
+                "reference_solution": "n = int(input())\nprint(sum(range(1, n + 1)))",
+                "test_cases": [
+                    {"input_data": "4", "expected_output": "10", "is_hidden": False},
+                    {"input_data": "10", "expected_output": "55", "is_hidden": True},
+                ],
+            },
+        ]
+    }
+
+    with patch("app.ai.practice_generator._call_llm_provider", return_value=json.dumps(mock_payload)):
+        gen_res = client.post(
+            "/api/v1/admin/practice/questions/ai-generate",
+            headers=admin_hdrs,
+            json={
+                "count": 2,
+                "topic": "Mixed",
+                "difficulty": "easy",
+                "instructions": "Beginner Python practice problems",
+                "status": "published",
+                "assign_all": True,
+            },
+        )
+    assert gen_res.status_code == 201, gen_res.text
+    gdata = gen_res.json()
+    assert gdata["generated_count"] == 2
+    assert gdata["provider_used"] == "openrouter"
+    assert gdata["model_used"] == "openai/gpt-4o-mini"
+
+    titles = [q["title"] for q in gdata["questions"]]
+    assert "Square a Positive Integer" in titles
+    assert "Sum 1 to N Loop" in titles
+    assert "Broken Output Mismatch Challenge" not in titles
+
+    # Starter code was sanitized and did NOT leak reference solution
+    sq = next(q for q in gdata["questions"] if q["title"] == "Square a Positive Integer")
+    assert "n ** 2" not in sq["starter_code"]
+    assert sq["assign_all"] is True
+    assert sq["status"] == "published"

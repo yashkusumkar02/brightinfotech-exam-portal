@@ -8,12 +8,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.ai.practice_generator import generate_practice_questions_with_ai
+from app.ai.question_generator import AIProviderError, acquire_ai_generation_slot
 from app.code_execution.sandbox import execute_python_code
 from app.core.database import get_db
 from app.models.models import (
+    AIGenerationLog,
     Admin,
     Batch,
     BatchStudent,
+    InstituteSettings,
     PracticeAssignment,
     PracticeAttempt,
     PracticeHint,
@@ -24,6 +28,7 @@ from app.models.models import (
 )
 from app.security.auth import get_current_admin, get_current_student
 from app.security.rate_limit import enforce_rate_limit
+from app.services.ai_provider_manager import get_ordered_provider_chain, record_provider_health
 
 router = APIRouter(tags=["Practice Arena"])
 
@@ -97,6 +102,18 @@ class PracticeRunRequest(BaseModel):
 class PracticeSubmitRequest(BaseModel):
     code: str = Field(..., min_length=1, max_length=50000)
     language: str = Field(default="python", max_length=40)
+
+
+class PracticeAIGenerateRequest(BaseModel):
+    count: int = Field(default=3, ge=1, le=15)
+    topic: str = Field(default="Mixed", max_length=100)
+    difficulty: Literal["easy", "medium", "hard", "mixed"] = "easy"
+    instructions: str = Field(default="", max_length=2000)
+    provider_override: Optional[str] = Field(default=None, max_length=50)
+    status: Literal["draft", "published"] = "published"
+    assign_all: bool = True
+    batch_ids: List[str] = Field(default_factory=list)
+    student_ids: List[str] = Field(default_factory=list)
 
 
 # --- Authorization & Helpers ---
@@ -447,6 +464,139 @@ def admin_create_practice_question(
     db.commit()
     db.refresh(q)
     return _serialize_admin_question(db, q, include_details=True)
+
+
+@router.post("/admin/practice/questions/ai-generate", status_code=status.HTTP_201_CREATED)
+def admin_ai_generate_practice_questions(
+    payload: PracticeAIGenerateRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Automatically generate & sandbox-verify Practice Arena coding questions using configured exam AI models."""
+    provider_chain = get_ordered_provider_chain(
+        db,
+        preferred_provider=(payload.provider_override.strip().lower() if payload.provider_override else None),
+    )
+    if not provider_chain:
+        raise HTTPException(
+            status_code=400,
+            detail="No active AI provider configured. Please enable an AI provider and add its API key in System Settings.",
+        )
+
+    existing_titles = [row[0] for row in db.query(PracticeQuestion.title).all() if row[0]]
+    inst = db.query(InstituteSettings).first()
+    max_conc = int(inst.max_ai_concurrency if inst and inst.max_ai_concurrency else 4)
+
+    def _health_cb(prov: str, ok: bool, err: Optional[str], key: str) -> None:
+        record_provider_health(db, prov, ok=ok, error_message=err, api_key=key)
+
+    try:
+        with acquire_ai_generation_slot(max_concurrency=max_conc):
+            result = generate_practice_questions_with_ai(
+                count=payload.count,
+                topic=payload.topic.strip() or "Mixed",
+                difficulty=payload.difficulty,
+                instructions=payload.instructions,
+                allowed_topics=PRACTICE_TOPICS,
+                existing_titles=existing_titles,
+                provider_chain=provider_chain,
+                on_provider_health=_health_cb,
+            )
+    except AIProviderError as exc:
+        db.add(
+            AIGenerationLog(
+                provider=provider_chain[0]["provider"],
+                model=provider_chain[0]["model"],
+                used_fallback=False,
+                status="failed",
+                question_count=0,
+                error_message=f"[Practice AI] {exc.user_message}"[:1000],
+            )
+        )
+        db.commit()
+        raise HTTPException(status_code=exc.status_code, detail=exc.user_message) from exc
+
+    created_questions: List[Dict[str, Any]] = []
+    for item in result["questions"]:
+        upsert_payload = PracticeQuestionUpsert(
+            title=item["title"],
+            language="python",
+            topic=item["topic"],
+            difficulty=item["difficulty"],
+            description=item["description"],
+            input_format=item["input_format"],
+            output_format=item["output_format"],
+            constraints=item["constraints"],
+            example_input=item["example_input"],
+            example_output=item["example_output"],
+            explanation=item["explanation"],
+            starter_code=item["starter_code"],
+            status=payload.status,
+            assign_all=payload.assign_all,
+            batch_ids=payload.batch_ids,
+            student_ids=payload.student_ids,
+            test_cases=[
+                PracticeTestCaseIn(
+                    input_data=tc["input_data"],
+                    expected_output=tc["expected_output"],
+                    is_hidden=bool(tc["is_hidden"]),
+                )
+                for tc in item["test_cases"]
+            ],
+            hints=[PracticeHintIn(hint_text=h) for h in item["hints"]],
+        )
+        q = PracticeQuestion(
+            title=upsert_payload.title,
+            language="python",
+            topic=upsert_payload.topic,
+            difficulty=upsert_payload.difficulty,
+            description=upsert_payload.description,
+            input_format=upsert_payload.input_format,
+            output_format=upsert_payload.output_format,
+            constraints=upsert_payload.constraints,
+            example_input=upsert_payload.example_input,
+            example_output=upsert_payload.example_output,
+            explanation=upsert_payload.explanation,
+            starter_code=upsert_payload.starter_code,
+            status=upsert_payload.status,
+            execution_timeout_sec=5,
+            memory_limit_mb=128,
+            created_by=admin.id,
+            published_at=_utcnow() if upsert_payload.status == "published" else None,
+        )
+        db.add(q)
+        db.flush()
+        _replace_children(db, q, upsert_payload)
+        db.flush()
+        db.refresh(q)
+        created_questions.append(_serialize_admin_question(db, q, include_details=True))
+
+    db.add(
+        AIGenerationLog(
+            provider=result["provider_used"],
+            model=result["model_used"],
+            used_fallback=bool(result["used_fallback"]),
+            status="success",
+            question_count=len(created_questions),
+            duration_ms=result["duration_ms"],
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            total_tokens=result["total_tokens"],
+            estimated_cost_usd=result["estimated_cost_usd"],
+        )
+    )
+    db.commit()
+
+    return {
+        "generated_count": len(created_questions),
+        "requested_count": payload.count,
+        "provider_used": result["provider_used"],
+        "model_used": result["model_used"],
+        "used_fallback": result["used_fallback"],
+        "total_tokens": result["total_tokens"],
+        "estimated_cost_usd": result["estimated_cost_usd"],
+        "questions": created_questions,
+    }
 
 
 @router.get("/admin/practice/questions/{question_id}")
