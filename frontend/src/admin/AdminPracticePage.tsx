@@ -114,6 +114,48 @@ interface PracticeAnalyticsData {
   }[];
 }
 
+const LEARNING_STAGES = [
+  {
+    id: 'basics',
+    label: 'Basics Only — Variables & Math (No if/else, no loops, no split)',
+    beginnerSafe: true,
+  },
+  {
+    id: 'conditions',
+    label: 'Up to If / Elif / Else (Separate-line inputs, no loops or split)',
+    beginnerSafe: true,
+  },
+  {
+    id: 'loops',
+    label: 'Up to Loops (for / while) — Beginner Standard (NO split / lists)',
+    beginnerSafe: true,
+  },
+  {
+    id: 'functions',
+    label: 'Up to Functions (def) — Separate-line inputs (NO split / lists)',
+    beginnerSafe: true,
+  },
+  {
+    id: 'lists_strings',
+    label: 'Up to Lists & Strings (.split() & indexing allowed)',
+    beginnerSafe: false,
+  },
+  {
+    id: 'full',
+    label: 'Full Python (Lists, Tuples, Sets, Dictionaries & Files)',
+    beginnerSafe: false,
+  },
+] as const;
+
+const AI_QUICK_PRESETS = [
+  { id: 'p_basics', label: 'Variables & Math', stage: 'basics', topic: 'Variables', difficulty: 'easy' as const },
+  { id: 'p_cond', label: 'If / Else Decisions', stage: 'conditions', topic: 'Conditional Statements', difficulty: 'easy' as const },
+  { id: 'p_loops', label: 'For / While Loops', stage: 'loops', topic: 'Loops', difficulty: 'easy' as const },
+  { id: 'p_func', label: 'Functions (def)', stage: 'functions', topic: 'Functions', difficulty: 'easy' as const },
+  { id: 'p_lists', label: 'Lists & split()', stage: 'lists_strings', topic: 'Lists', difficulty: 'medium' as const },
+  { id: 'p_mixed', label: 'Mixed (Current Level)', stage: '', topic: 'Mixed', difficulty: 'easy' as const },
+];
+
 const emptyForm = () => ({
   title: '',
   language: 'python',
@@ -146,10 +188,12 @@ export const AdminPracticePage: React.FC = () => {
 
   const [showAiModal, setShowAiModal] = useState(false);
   const [aiGenerating, setAiGenerating] = useState(false);
+  const [showAiAdvanced, setShowAiAdvanced] = useState(false);
   const [aiForm, setAiForm] = useState({
     count: 3,
     topic: 'Mixed',
     difficulty: 'easy' as 'easy' | 'medium' | 'hard' | 'mixed',
+    learning_stage: 'loops' as 'basics' | 'conditions' | 'loops' | 'functions' | 'lists_strings' | 'full',
     instructions: '',
     provider_override: '',
     status: 'published' as 'draft' | 'published',
@@ -434,6 +478,7 @@ export const AdminPracticePage: React.FC = () => {
           count: Math.max(1, Math.min(15, Number(aiForm.count) || 3)),
           topic: aiForm.topic,
           difficulty: aiForm.difficulty,
+          learning_stage: aiForm.learning_stage,
           instructions: aiForm.instructions,
           provider_override: aiForm.provider_override || null,
           status: aiForm.status,
@@ -1379,8 +1424,8 @@ export const AdminPracticePage: React.FC = () => {
         open={showAiModal}
         onClose={() => !aiGenerating && setShowAiModal(false)}
         title="AI Generate Practice Questions"
-        subtitle="Uses your configured Exam AI Providers & automatically verifies every test case in Python sandbox."
-        size="lg"
+        subtitle="Pick what students have learned so far — AI generates & sandbox-verifies ready-to-solve questions."
+        size="xl"
         onSubmit={handleAiGenerate}
         footer={
           <>
@@ -1406,6 +1451,7 @@ export const AdminPracticePage: React.FC = () => {
         {(() => {
           const enabledProviders = aiProviders.filter((p) => p.is_enabled && p.api_key_present);
           const primaryProv = enabledProviders.find((p) => p.role === 'primary') || enabledProviders[0];
+          const activeStageMeta = LEARNING_STAGES.find((st) => st.id === aiForm.learning_stage);
           return (
             <div className="space-y-4">
               <div
@@ -1433,28 +1479,134 @@ export const AdminPracticePage: React.FC = () => {
                 <span className="text-[11px] font-semibold text-neutral-500">Shared with Exam AI Engine</span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {/* Step 1: 1-Click Presets */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-bold uppercase tracking-wider text-neutral-600">
+                  1. Quick Presets (Click One to Auto-Fill)
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {AI_QUICK_PRESETS.map((preset) => {
+                    const selected =
+                      (preset.stage ? aiForm.learning_stage === preset.stage : true) &&
+                      aiForm.topic === preset.topic &&
+                      aiForm.difficulty === preset.difficulty;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          setAiForm((f) => ({
+                            ...f,
+                            learning_stage: (preset.stage || f.learning_stage) as any,
+                            topic: preset.topic,
+                            difficulty: preset.difficulty,
+                          }))
+                        }
+                        className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                          selected
+                            ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
+                            : 'bg-white border-neutral-200 text-neutral-700 hover:border-orange-300 hover:bg-orange-50/50'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: What Have Students Learned So Far */}
+              <div className="rounded-xl border border-neutral-200 bg-neutral-50/80 p-3.5 space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-neutral-700">
+                  2. What Have Students Learned So Far? (Prevents Unfamiliar Syntax)
+                </label>
+                <select
+                  aria-label="What have students learned so far"
+                  value={aiForm.learning_stage}
+                  onChange={(e) => setAiForm({ ...aiForm, learning_stage: e.target.value as any })}
+                  className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm font-medium text-neutral-900"
+                >
+                  {LEARNING_STAGES.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label}
+                    </option>
+                  ))}
+                </select>
+                {activeStageMeta?.beginnerSafe && (
+                  <p className="text-[11px] font-medium text-orange-700 bg-orange-50 border border-orange-200 rounded-lg px-2.5 py-1.5">
+                    Beginner-safe mode active: AI will <strong>never</strong> use <code>.split()</code>, <code>map()</code>, or lists, and multiple inputs will always appear on separate lines (e.g. one <code>int(input())</code> per line).
+                  </p>
+                )}
+              </div>
+
+              {/* Step 3: Count, Difficulty, Topic, Status */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block text-xs font-medium mb-1">How Many Questions *</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={15}
-                    required
-                    value={aiForm.count}
-                    onChange={(e) => setAiForm({ ...aiForm, count: Math.max(1, Math.min(15, Number(e.target.value) || 1)) })}
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm font-semibold"
-                  />
+                  <label className="block text-xs font-medium mb-1.5">How Many Questions *</label>
+                  <div className="flex items-center gap-2">
+                    {[3, 5, 10].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setAiForm({ ...aiForm, count: n })}
+                        className={`px-3 py-2 rounded-xl border text-xs font-bold transition ${
+                          aiForm.count === n
+                            ? 'bg-neutral-900 border-neutral-900 text-white'
+                            : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      aria-label="Custom question count"
+                      min={1}
+                      max={15}
+                      required
+                      value={aiForm.count}
+                      onChange={(e) => setAiForm({ ...aiForm, count: Math.max(1, Math.min(15, Number(e.target.value) || 1)) })}
+                      className="w-20 rounded-xl border border-neutral-300 px-3 py-2 text-sm font-semibold text-center"
+                    />
+                  </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium mb-1">Topic</label>
+                  <label className="block text-xs font-medium mb-1.5">Difficulty</label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: 'easy', label: 'Easy' },
+                        { id: 'medium', label: 'Medium' },
+                        { id: 'hard', label: 'Hard' },
+                        { id: 'mixed', label: 'Mixed' },
+                      ] as const
+                    ).map((d) => (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => setAiForm({ ...aiForm, difficulty: d.id })}
+                        className={`py-2 rounded-xl border text-xs font-semibold transition ${
+                          aiForm.difficulty === d.id
+                            ? 'bg-orange-600 border-orange-600 text-white'
+                            : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1">Topic Focus</label>
                   <select
+                    aria-label="Practice topic focus"
                     value={aiForm.topic}
                     onChange={(e) => setAiForm({ ...aiForm, topic: e.target.value })}
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                    className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm"
                   >
-                    <option value="Mixed">Mixed (Auto Topics)</option>
+                    <option value="Mixed">Mixed (Auto from Student Level)</option>
                     {PRACTICE_TOPICS.map((t) => (
                       <option key={t} value={t}>
                         {t}
@@ -1464,64 +1616,23 @@ export const AdminPracticePage: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium mb-1">Difficulty</label>
-                  <select
-                    value={aiForm.difficulty}
-                    onChange={(e) => setAiForm({ ...aiForm, difficulty: e.target.value as any })}
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
-                  >
-                    <option value="easy">Easy (Beginner-Friendly)</option>
-                    <option value="medium">Medium</option>
-                    <option value="hard">Hard</option>
-                    <option value="mixed">Mixed (Easy + Medium + Hard)</option>
-                  </select>
-                </div>
-
-                <div>
                   <label className="block text-xs font-medium mb-1">Publish Status</label>
                   <select
+                    aria-label="Publish status"
                     value={aiForm.status}
                     onChange={(e) => setAiForm({ ...aiForm, status: e.target.value as any })}
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                    className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm"
                   >
-                    <option value="published">Publish Immediately</option>
+                    <option value="published">Publish Immediately to Students</option>
                     <option value="draft">Save as Draft (Review First)</option>
                   </select>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium mb-1">AI Provider Override (Optional)</label>
-                  <select
-                    value={aiForm.provider_override}
-                    onChange={(e) => setAiForm({ ...aiForm, provider_override: e.target.value })}
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
-                  >
-                    <option value="">Auto Failover Chain (Primary → Fallback)</option>
-                    {enabledProviders.map((p) => (
-                      <option key={p.provider} value={p.provider}>
-                        {p.display_name} ({p.model_name})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium mb-1">Custom Topic Focus / Notes (Optional)</label>
-                  <input
-                    value={aiForm.instructions}
-                    onChange={(e) => setAiForm({ ...aiForm, instructions: e.target.value })}
-                    placeholder="e.g. Beginner loops & even/odd problems with simple stdin"
-                    className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
-                  />
-                </div>
-              </div>
-
-              {/* Assignment Target (Defaults to All Active Students) */}
+              {/* Step 4: Assignment Target */}
               <div className="space-y-2.5 border border-neutral-200 rounded-xl p-3.5 bg-neutral-50/70">
                 <div className="text-xs font-bold uppercase text-neutral-700">
-                  Assign Generated Questions To Active Students
+                  3. Assign Generated Questions To Active Students
                 </div>
                 <label className="flex items-center gap-2 text-xs font-semibold text-neutral-800 cursor-pointer bg-white border border-neutral-200 rounded-lg px-3 py-2">
                   <input
@@ -1562,6 +1673,46 @@ export const AdminPracticePage: React.FC = () => {
                         );
                       })}
                       {batches.length === 0 && <span className="text-xs text-neutral-400">No batches available.</span>}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Optional Advanced Section (Collapsed by Default so Admin Never Has to Guess) */}
+              <div className="border border-neutral-200 rounded-xl bg-white">
+                <button
+                  type="button"
+                  onClick={() => setShowAiAdvanced((v) => !v)}
+                  className="w-full px-3.5 py-2 text-left text-xs font-semibold text-neutral-600 hover:text-neutral-900 flex items-center justify-between"
+                >
+                  <span>Optional: Custom Notes &amp; AI Model Override</span>
+                  <span>{showAiAdvanced ? 'Hide ▲' : 'Show ▼'}</span>
+                </button>
+                {showAiAdvanced && (
+                  <div className="px-3.5 pb-3.5 pt-1 border-t border-neutral-100 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium mb-1">AI Provider Override (Optional)</label>
+                      <select
+                        value={aiForm.provider_override}
+                        onChange={(e) => setAiForm({ ...aiForm, provider_override: e.target.value })}
+                        className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                      >
+                        <option value="">Auto Failover Chain (Primary → Fallback)</option>
+                        {enabledProviders.map((p) => (
+                          <option key={p.provider} value={p.provider}>
+                            {p.display_name} ({p.model_name})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium mb-1">Custom Notes (Optional)</label>
+                      <input
+                        value={aiForm.instructions}
+                        onChange={(e) => setAiForm({ ...aiForm, instructions: e.target.value })}
+                        placeholder="e.g. Focus on star patterns or multiplication table"
+                        className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+                      />
                     </div>
                   </div>
                 )}

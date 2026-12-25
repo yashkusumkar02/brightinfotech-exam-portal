@@ -2069,13 +2069,18 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     fireEvent.click(screen.getByRole('button', { name: /AI Generate Questions/i }));
     expect(await screen.findByText(/AI Generate Practice Questions/i)).toBeInTheDocument();
     expect(screen.getByText(/Shared with Exam AI Engine/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/What have students learned so far/i)).toBeInTheDocument();
     expect(screen.getAllByText(/openai\/gpt-4o-mini/i).length).toBeGreaterThanOrEqual(1);
 
-    fireEvent.click(screen.getByRole('button', { name: /Generate 3 Question\(s\)/i }));
+    fireEvent.click(screen.getByRole('button', { name: /If \/ Else Decisions/i }));
+    fireEvent.click(screen.getByRole('button', { name: '5' }));
+    fireEvent.click(screen.getByRole('button', { name: /Generate 5 Question\(s\)/i }));
     await waitFor(() => {
       expect(aiBody).not.toBeNull();
     });
-    expect(aiBody.count).toBe(3);
+    expect(aiBody.count).toBe(5);
+    expect(aiBody.learning_stage).toBe('conditions');
+    expect(aiBody.topic).toBe('Conditional Statements');
     expect(aiBody.difficulty).toBe('easy');
     expect(aiBody.assign_all).toBe(true);
   });

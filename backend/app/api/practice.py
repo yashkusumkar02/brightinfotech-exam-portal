@@ -108,6 +108,7 @@ class PracticeAIGenerateRequest(BaseModel):
     count: int = Field(default=3, ge=1, le=15)
     topic: str = Field(default="Mixed", max_length=100)
     difficulty: Literal["easy", "medium", "hard", "mixed"] = "easy"
+    learning_stage: Literal["basics", "conditions", "loops", "functions", "lists_strings", "full"] = "loops"
     instructions: str = Field(default="", max_length=2000)
     provider_override: Optional[str] = Field(default=None, max_length=50)
     status: Literal["draft", "published"] = "published"
@@ -496,6 +497,7 @@ def admin_ai_generate_practice_questions(
                 count=payload.count,
                 topic=payload.topic.strip() or "Mixed",
                 difficulty=payload.difficulty,
+                learning_stage=payload.learning_stage,
                 instructions=payload.instructions,
                 allowed_topics=PRACTICE_TOPICS,
                 existing_titles=existing_titles,

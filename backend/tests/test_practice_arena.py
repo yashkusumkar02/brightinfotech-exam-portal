@@ -357,3 +357,60 @@ def test_practice_ai_generation_reuses_exam_providers_verifies_sandbox_and_assig
     assert "n ** 2" not in sq["starter_code"]
     assert sq["assign_all"] is True
     assert sq["status"] == "published"
+
+
+def test_practice_ai_rejects_split_and_space_separated_input_before_lists_stage():
+    admin_hdrs = _admin_headers()
+
+    payload_with_split_and_valid = {
+        "questions": [
+            {
+                "title": "Max Of Three Space Separated Using Split",
+                "topic": "Conditional Statements",
+                "difficulty": "easy",
+                "description": "Find max of 3 numbers separated by space on one line.",
+                "input_format": "Three space-separated integers on one line.",
+                "output_format": "Maximum number",
+                "starter_code": "# Write your Python solution here\n",
+                "hints": ["Compare values"],
+                "reference_solution": "a, b, c = map(int, input().split())\nprint(max(a, b, c))",
+                "test_cases": [
+                    {"input_data": "4 9 2", "expected_output": "9", "is_hidden": False},
+                ],
+            },
+            {
+                "title": "Largest of Three Separate Lines Beginner",
+                "topic": "Conditional Statements",
+                "difficulty": "easy",
+                "description": "Read three integers one per line and print the largest.",
+                "input_format": "Three integers on separate lines.",
+                "output_format": "Print the largest integer.",
+                "starter_code": "# Write your Python solution here\n",
+                "hints": ["Read a, b, c on separate lines with int(input())."],
+                "reference_solution": "a = int(input())\nb = int(input())\nc = int(input())\nif a >= b and a >= c:\n    print(a)\nelif b >= c:\n    print(b)\nelse:\n    print(c)",
+                "test_cases": [
+                    {"input_data": "4\n9\n2", "expected_output": "9", "is_hidden": False},
+                    {"input_data": "-5\n-1\n-9", "expected_output": "-1", "is_hidden": True},
+                ],
+            },
+        ]
+    }
+
+    with patch("app.ai.practice_generator._call_llm_provider", return_value=json.dumps(payload_with_split_and_valid)):
+        res = client.post(
+            "/api/v1/admin/practice/questions/ai-generate",
+            headers=admin_hdrs,
+            json={
+                "count": 1,
+                "topic": "Conditional Statements",
+                "difficulty": "easy",
+                "learning_stage": "loops",
+                "status": "published",
+                "assign_all": True,
+            },
+        )
+    assert res.status_code == 201, res.text
+    data = res.json()
+    assert data["generated_count"] == 1
+    assert data["questions"][0]["title"] == "Largest of Three Separate Lines Beginner"
+    assert "4\n9\n2" in data["questions"][0]["example_input"]
