@@ -133,6 +133,11 @@ class Exam(Base):
     require_microphone: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     capture_evidence: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     evidence_retention_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    coding_language: Mapped[str] = mapped_column(String(40), default="python", nullable=False)
+    proctor_browser_visibility: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    proctor_copy_paste_restrict: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    proctor_camera_disconnect_alert: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    proctor_auto_submit_timer: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     allow_question_pool_reuse: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     max_tokens_budget: Mapped[int] = mapped_column(Integer, default=200000, nullable=False)
     max_tokens_per_student: Mapped[int] = mapped_column(Integer, default=12000, nullable=False)
@@ -161,6 +166,7 @@ class ExamAssignment(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     exam_id: Mapped[str] = mapped_column(String(36), ForeignKey("exams.id", ondelete="CASCADE"), nullable=False)
     student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
+    camera_proctoring_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -196,6 +202,8 @@ class QuestionBank(Base):
     output_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     syllabus_topic_verified: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     validation_status: Mapped[str] = mapped_column(String(20), default="valid", nullable=False)
+    validation_summary: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     public_test_cases: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     hidden_test_cases: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     execution_timeout_sec: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
@@ -385,6 +393,7 @@ class ExamAttempt(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     camera_consent_given: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    camera_proctoring_required: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     active_session_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
     camera_status: Mapped[str] = mapped_column(String(30), default="unknown", nullable=False)
     face_status: Mapped[str] = mapped_column(String(30), default="unknown", nullable=False)
@@ -470,6 +479,11 @@ class ExamMonitoringEvent(Base):
     student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    confidence_score: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False)
+    review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -748,6 +762,10 @@ class PracticeQuestion(Base):
     example_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
     explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
     starter_code: Mapped[str] = mapped_column(Text, default="# Write your Python solution here\n", nullable=False)
+    reference_solution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    curriculum_topics: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    validation_summary: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    is_approved: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="draft", nullable=False, index=True)
     execution_timeout_sec: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     memory_limit_mb: Mapped[int] = mapped_column(Integer, default=128, nullable=False)
@@ -761,6 +779,7 @@ class PracticeQuestion(Base):
     hints: Mapped[list["PracticeHint"]] = relationship("PracticeHint", back_populates="question", cascade="all, delete-orphan", order_by="PracticeHint.hint_order")
     attempts: Mapped[list["PracticeAttempt"]] = relationship("PracticeAttempt", back_populates="question", cascade="all, delete-orphan")
     submissions: Mapped[list["PracticeSubmission"]] = relationship("PracticeSubmission", back_populates="question", cascade="all, delete-orphan")
+    feedbacks: Mapped[list["PracticeFeedback"]] = relationship("PracticeFeedback", back_populates="question", cascade="all, delete-orphan")
 
 
 class PracticeAssignment(Base):
@@ -851,3 +870,21 @@ class PracticeSubmission(Base):
 
     question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="submissions")
     attempt: Mapped["PracticeAttempt | None"] = relationship("PracticeAttempt", back_populates="submissions")
+
+
+class PracticeFeedback(Base):
+    """Student usability / quality feedback on a Practice Arena coding question."""
+
+    __tablename__ = "practice_feedback"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(60), nullable=False)
+    comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="open", nullable=False)  # open | reviewed | resolved
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="feedbacks")

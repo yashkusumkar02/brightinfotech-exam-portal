@@ -1,5 +1,6 @@
 """Main FastAPI entrypoint for BrightInfoTech Python Examination Portal."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
@@ -16,6 +17,7 @@ from app.core.database import SessionLocal, init_db
 from app.models.models import Admin, ExamGenerationJob, ExamGenerationLog, InstituteSettings, QuestionBank
 from app.security.auth import hash_password
 from app.services.ai_provider_manager import ensure_default_ai_providers
+from app.services.exam_lifecycle import sync_expired_exams
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +79,22 @@ def bootstrap_initial_data() -> None:
                 )
         if stale_jobs:
             db.commit()
+        sync_expired_exams(db)
     finally:
         db.close()
+
+
+async def _exam_expiry_scheduler() -> None:
+    """Periodically auto-complete exams whose scheduled IST end_time has passed."""
+    while True:
+        await asyncio.sleep(30)
+        db = SessionLocal()
+        try:
+            sync_expired_exams(db)
+        except Exception:  # noqa: BLE001
+            logger.exception("Error while running periodic exam expiry sync")
+        finally:
+            db.close()
 
 
 @asynccontextmanager
@@ -89,7 +105,18 @@ async def lifespan(_app: FastAPI):
     except Exception:  # noqa: BLE001
         pass
     bootstrap_initial_data()
-    yield
+    expiry_task = None
+    if get_settings().APP_ENV != "test":
+        expiry_task = asyncio.create_task(_exam_expiry_scheduler())
+    try:
+        yield
+    finally:
+        if expiry_task is not None:
+            expiry_task.cancel()
+            try:
+                await expiry_task
+            except asyncio.CancelledError:
+                pass
 
 
 settings = get_settings()

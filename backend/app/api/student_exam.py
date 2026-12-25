@@ -57,6 +57,7 @@ from app.security.auth import (
     verify_exam_session_token,
 )
 from app.security.rate_limit import enforce_rate_limit, rate_limiter
+from app.services.exam_lifecycle import compute_attempt_hard_expiry, sync_expired_exams
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -265,6 +266,7 @@ def get_student_dashboard(
     student: Student = Depends(get_current_student),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db, now_ist=_current_ist_now())
     assignments = db.query(ExamAssignment).filter(ExamAssignment.student_id == student.id).all()
     exam_ids = [a.exam_id for a in assignments]
     exams = db.query(Exam).filter(Exam.id.in_(exam_ids)).order_by(Exam.exam_date.asc()).all() if exam_ids else []
@@ -390,12 +392,32 @@ def get_student_dashboard(
     }
 
 
+def _effective_camera_proctoring(
+    db: Session,
+    exam: Optional[Exam],
+    student_id: str,
+    assigned: Optional[ExamAssignment] = None,
+) -> bool:
+    """Resolve effective per-student camera proctoring requirement."""
+    if not exam or not bool(getattr(exam, "require_camera_proctoring", True)):
+        return False
+    row = assigned or (
+        db.query(ExamAssignment)
+        .filter(ExamAssignment.exam_id == exam.id, ExamAssignment.student_id == student_id)
+        .first()
+    )
+    if not row:
+        return True
+    return bool(getattr(row, "camera_proctoring_enabled", True))
+
+
 @router.get("/exams/{exam_id}/instructions")
 def get_exam_instructions(
     exam_id: str,
     student: Student = Depends(get_current_student),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db, exam_id=exam_id, now_ist=_current_ist_now())
     assigned = (
         db.query(ExamAssignment)
         .filter(ExamAssignment.exam_id == exam_id, ExamAssignment.student_id == student.id)
@@ -422,11 +444,13 @@ def get_exam_instructions(
         _compute_ist_window(exam) if (exam.exam_date and exam.start_time and exam.end_time) else (None, None, None)
     )
 
+    cam_required = _effective_camera_proctoring(db, exam, student.id, assigned)
     return {
         "exam_id": exam.id,
         "title": exam.title,
         "description": exam.description,
         "course_name": exam.course_name,
+        "coding_language": getattr(exam, "coding_language", "python") or "python",
         "syllabus_topics": exam.syllabus_topics or [],
         "exam_date": str(exam.exam_date),
         "start_time": str(exam.start_time),
@@ -448,13 +472,17 @@ def get_exam_instructions(
         "negative_marks_per_wrong": exam.negative_marks_per_wrong,
         "warning_threshold": exam.warning_threshold,
         "max_tab_switches": int(getattr(exam, "max_tab_switches", 2) or 2),
-        "require_camera_proctoring": bool(getattr(exam, "require_camera_proctoring", True)),
+        "require_camera_proctoring": cam_required,
         "require_fullscreen": bool(getattr(exam, "require_fullscreen", True)),
         "monitor_tab_switch": bool(getattr(exam, "monitor_tab_switch", True)),
-        "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)),
-        "detect_no_face": bool(getattr(exam, "detect_no_face", True)),
-        "require_microphone": bool(getattr(exam, "require_microphone", False)),
-        "capture_evidence": bool(getattr(exam, "capture_evidence", False)),
+        "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)) and cam_required,
+        "detect_no_face": bool(getattr(exam, "detect_no_face", True)) and cam_required,
+        "require_microphone": bool(getattr(exam, "require_microphone", False)) and cam_required,
+        "capture_evidence": bool(getattr(exam, "capture_evidence", False)) and cam_required,
+        "proctor_browser_visibility": bool(getattr(exam, "proctor_browser_visibility", True)),
+        "proctor_copy_paste_restrict": bool(getattr(exam, "proctor_copy_paste_restrict", True)),
+        "proctor_camera_disconnect_alert": bool(getattr(exam, "proctor_camera_disconnect_alert", True)) and cam_required,
+        "proctor_auto_submit_timer": bool(getattr(exam, "proctor_auto_submit_timer", True)),
         "instructions": exam.instructions,
         "status": exam.status,
         "has_active_attempt": bool(active_attempt),
@@ -557,6 +585,7 @@ def start_or_resume_exam(
     if not assigned:
         raise HTTPException(status_code=403, detail="You are not assigned to this examination.")
 
+    sync_expired_exams(db, exam_id=exam_id, now_ist=_current_ist_now())
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
     if not exam:
         raise HTTPException(status_code=404, detail="Examination not found.")
@@ -564,6 +593,8 @@ def start_or_resume_exam(
         raise HTTPException(status_code=403, detail="This examination is archived and no longer accepting attempts.")
     if exam.status == "cancelled":
         raise HTTPException(status_code=403, detail="This examination has been cancelled by the administrator.")
+    if exam.status == "completed":
+        raise HTTPException(status_code=403, detail="Examination availability window has already closed.")
     if exam.status not in ("published", "scheduled", "active", "live"):
         raise HTTPException(status_code=403, detail="Examination is not currently open for starting.")
 
@@ -582,7 +613,7 @@ def start_or_resume_exam(
             .first()
         )
         if active_attempt:
-            exp = _ensure_aware_utc(active_attempt.expires_at)
+            exp = compute_attempt_hard_expiry(active_attempt, exam)
             if now > exp + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
                 finalize_attempt_evaluation(db, active_attempt, exam, submission_status="auto_submitted")
                 raise HTTPException(status_code=400, detail="Your previous attempt expired and was auto-submitted.")
@@ -594,18 +625,26 @@ def start_or_resume_exam(
 
             _set_exam_session_cookie(response, active_attempt, exam, student)
             questions = _build_student_question_views(db, exam, student.id, active_attempt.id)
+            cam_required = _effective_camera_proctoring(db, exam, student.id, assigned) and bool(
+                getattr(active_attempt, "camera_proctoring_required", True)
+            )
             return {
                 "attempt_id": active_attempt.id,
                 "exam_id": exam.id,
                 "exam_title": exam.title,
+                "coding_language": getattr(exam, "coding_language", "python") or "python",
                 "allow_navigation": exam.allow_navigation,
-                "require_camera_proctoring": bool(getattr(exam, "require_camera_proctoring", True)),
+                "require_camera_proctoring": cam_required,
                 "require_fullscreen": bool(getattr(exam, "require_fullscreen", True)),
                 "monitor_tab_switch": bool(getattr(exam, "monitor_tab_switch", True)),
-                "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)),
-                "detect_no_face": bool(getattr(exam, "detect_no_face", True)),
-                "require_microphone": bool(getattr(exam, "require_microphone", False)),
-                "capture_evidence": bool(getattr(exam, "capture_evidence", False)),
+                "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)) and cam_required,
+                "detect_no_face": bool(getattr(exam, "detect_no_face", True)) and cam_required,
+                "require_microphone": bool(getattr(exam, "require_microphone", False)) and cam_required,
+                "capture_evidence": bool(getattr(exam, "capture_evidence", False)) and cam_required,
+                "proctor_browser_visibility": bool(getattr(exam, "proctor_browser_visibility", True)),
+                "proctor_copy_paste_restrict": bool(getattr(exam, "proctor_copy_paste_restrict", True)),
+                "proctor_camera_disconnect_alert": bool(getattr(exam, "proctor_camera_disconnect_alert", True)) and cam_required,
+                "proctor_auto_submit_timer": bool(getattr(exam, "proctor_auto_submit_timer", True)),
                 "warning_threshold": exam.warning_threshold,
                 "warning_count": active_attempt.warning_count,
                 "max_tab_switches": int(getattr(exam, "max_tab_switches", 2) or 2),
@@ -618,23 +657,19 @@ def start_or_resume_exam(
                 "questions": questions,
             }
 
+        window_end_ist = None
         if exam.status in ("published", "scheduled", "active", "live") and exam.exam_date and exam.start_time and exam.end_time:
             ist_now = _current_ist_now()
-            window_start, window_end, latest_start = _compute_ist_window(exam)
+            window_start, window_end_ist, _ = _compute_ist_window(exam)
             if ist_now < window_start:
                 raise HTTPException(
                     status_code=403,
                     detail=f"Examination window has not started yet (opens {exam.exam_date} at {str(exam.start_time)[:5]} IST).",
                 )
-            if ist_now > window_end:
+            if ist_now > window_end_ist:
                 raise HTTPException(
                     status_code=403,
                     detail="Examination availability window has already closed.",
-                )
-            if ist_now > latest_start:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Latest permitted start time ({latest_start.strftime('%H:%M')} IST) has passed for a {exam.duration_minutes}-minute exam ending at {str(exam.end_time)[:5]} IST.",
                 )
 
         prior_attempts = (
@@ -717,13 +752,22 @@ def start_or_resume_exam(
                 detail="Your personalized question paper has not been prepared by the administrator yet. Your access code was NOT consumed.",
             )
 
-        # Start individual student timer cleanly using backend UTC timestamps
+        # Start individual student timer strictly capped by the scheduled IST end_time.
         start_now = datetime.now(timezone.utc)
         code_rec.is_used = True
         code_rec.used_at = start_now
 
-        expires_at = start_now + timedelta(minutes=exam.duration_minutes)
+        duration_secs = max(0, int(exam.duration_minutes * 60))
+        if window_end_ist is not None:
+            ist_remaining = max(0, int((window_end_ist - _current_ist_now()).total_seconds()))
+            capped_secs = min(duration_secs, ist_remaining)
+            expires_at = min(start_now + timedelta(seconds=capped_secs), window_end_ist.astimezone(timezone.utc))
+            remaining_secs = min(capped_secs, max(0, int((expires_at - start_now).total_seconds())))
+        else:
+            expires_at = start_now + timedelta(seconds=duration_secs)
+            remaining_secs = duration_secs
         session_token = secrets.token_urlsafe(24)
+        cam_required = _effective_camera_proctoring(db, exam, student.id, assigned)
         attempt = ExamAttempt(
             exam_id=exam.id,
             student_id=student.id,
@@ -731,12 +775,13 @@ def start_or_resume_exam(
             status="in_progress",
             started_at=start_now,
             expires_at=expires_at,
-            camera_consent_given=True,
+            camera_consent_given=cam_required,
+            camera_proctoring_required=cam_required,
             active_session_token=session_token,
             max_score=exam.total_marks,
-            camera_status="active",
-            face_status="pending",
-            lighting_status="pending",
+            camera_status="active" if cam_required else "not_applicable",
+            face_status="pending" if cam_required else "not_applicable",
+            lighting_status="pending" if cam_required else "not_applicable",
             fullscreen_active=bool(getattr(exam, "require_fullscreen", True)),
             last_activity_at=start_now,
         )
@@ -747,7 +792,7 @@ def start_or_resume_exam(
             actor_id=student.id,
             exam_id=exam.id,
             ip_address=client_ip,
-            details={"attempt_number": prior_attempts + 1},
+            details={"attempt_number": prior_attempts + 1, "camera_proctoring_required": cam_required},
         )
         db.commit()
         db.refresh(attempt)
@@ -758,14 +803,19 @@ def start_or_resume_exam(
             "attempt_id": attempt.id,
             "exam_id": exam.id,
             "exam_title": exam.title,
+            "coding_language": getattr(exam, "coding_language", "python") or "python",
             "allow_navigation": exam.allow_navigation,
-            "require_camera_proctoring": bool(getattr(exam, "require_camera_proctoring", True)),
+            "require_camera_proctoring": cam_required,
             "require_fullscreen": bool(getattr(exam, "require_fullscreen", True)),
             "monitor_tab_switch": bool(getattr(exam, "monitor_tab_switch", True)),
-            "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)),
-            "detect_no_face": bool(getattr(exam, "detect_no_face", True)),
-            "require_microphone": bool(getattr(exam, "require_microphone", False)),
-            "capture_evidence": bool(getattr(exam, "capture_evidence", False)),
+            "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)) and cam_required,
+            "detect_no_face": bool(getattr(exam, "detect_no_face", True)) and cam_required,
+            "require_microphone": bool(getattr(exam, "require_microphone", False)) and cam_required,
+            "capture_evidence": bool(getattr(exam, "capture_evidence", False)) and cam_required,
+            "proctor_browser_visibility": bool(getattr(exam, "proctor_browser_visibility", True)),
+            "proctor_copy_paste_restrict": bool(getattr(exam, "proctor_copy_paste_restrict", True)),
+            "proctor_camera_disconnect_alert": bool(getattr(exam, "proctor_camera_disconnect_alert", True)) and cam_required,
+            "proctor_auto_submit_timer": bool(getattr(exam, "proctor_auto_submit_timer", True)),
             "warning_threshold": exam.warning_threshold,
             "warning_count": attempt.warning_count,
             "max_tab_switches": int(getattr(exam, "max_tab_switches", 2) or 2),
@@ -774,7 +824,7 @@ def start_or_resume_exam(
             "started_at": attempt.started_at,
             "expires_at": attempt.expires_at,
             "server_now": start_now,
-            "remaining_seconds": exam.duration_minutes * 60,
+            "remaining_seconds": remaining_secs,
             "questions": questions,
         }
 
@@ -792,7 +842,7 @@ def get_active_attempt_paper(
     attempt = _get_student_attempt_or_404(db, attempt_id, student)
     exam = db.query(Exam).filter(Exam.id == attempt.exam_id).first()
     now = datetime.now(timezone.utc)
-    exp = _ensure_aware_utc(attempt.expires_at)
+    exp = compute_attempt_hard_expiry(attempt, exam)
 
     if attempt.status == "in_progress" and now > exp + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
         finalize_attempt_evaluation(db, attempt, exam, submission_status="auto_submitted")
@@ -805,18 +855,26 @@ def get_active_attempt_paper(
     _set_exam_session_cookie(response, attempt, exam, student)
 
     questions = _build_student_question_views(db, exam, student.id, attempt.id)
+    cam_required = _effective_camera_proctoring(db, exam, student.id) and bool(
+        getattr(attempt, "camera_proctoring_required", True)
+    )
     return {
         "attempt_id": attempt.id,
         "exam_id": exam.id,
         "exam_title": exam.title,
+        "coding_language": getattr(exam, "coding_language", "python") or "python",
         "allow_navigation": exam.allow_navigation,
-        "require_camera_proctoring": bool(getattr(exam, "require_camera_proctoring", True)),
+        "require_camera_proctoring": cam_required,
         "require_fullscreen": bool(getattr(exam, "require_fullscreen", True)),
         "monitor_tab_switch": bool(getattr(exam, "monitor_tab_switch", True)),
-        "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)),
-        "detect_no_face": bool(getattr(exam, "detect_no_face", True)),
-        "require_microphone": bool(getattr(exam, "require_microphone", False)),
-        "capture_evidence": bool(getattr(exam, "capture_evidence", False)),
+        "detect_multiple_faces": bool(getattr(exam, "detect_multiple_faces", True)) and cam_required,
+        "detect_no_face": bool(getattr(exam, "detect_no_face", True)) and cam_required,
+        "require_microphone": bool(getattr(exam, "require_microphone", False)) and cam_required,
+        "capture_evidence": bool(getattr(exam, "capture_evidence", False)) and cam_required,
+        "proctor_browser_visibility": bool(getattr(exam, "proctor_browser_visibility", True)),
+        "proctor_copy_paste_restrict": bool(getattr(exam, "proctor_copy_paste_restrict", True)),
+        "proctor_camera_disconnect_alert": bool(getattr(exam, "proctor_camera_disconnect_alert", True)) and cam_required,
+        "proctor_auto_submit_timer": bool(getattr(exam, "proctor_auto_submit_timer", True)),
         "warning_threshold": exam.warning_threshold,
         "warning_count": attempt.warning_count,
         "max_tab_switches": int(getattr(exam, "max_tab_switches", 2) or 2),
@@ -842,7 +900,7 @@ def save_student_answer(
     attempt = _get_student_attempt_or_404(db, attempt_id, student)
     exam = db.query(Exam).filter(Exam.id == attempt.exam_id).first()
     now = datetime.now(timezone.utc)
-    exp = _ensure_aware_utc(attempt.expires_at)
+    exp = compute_attempt_hard_expiry(attempt, exam)
 
     if attempt.status != "in_progress":
         raise HTTPException(status_code=400, detail="Examination already submitted.")
@@ -902,8 +960,9 @@ def run_student_code(
     attempt = _get_student_attempt_or_404(db, attempt_id, student)
     if attempt.status != "in_progress":
         raise HTTPException(status_code=400, detail="Examination is not in progress.")
+    exam_run = db.query(Exam).filter(Exam.id == attempt.exam_id).first()
     now = datetime.now(timezone.utc)
-    if now > _ensure_aware_utc(attempt.expires_at) + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
+    if now > compute_attempt_hard_expiry(attempt, exam_run) + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
         raise HTTPException(status_code=400, detail="Examination time expired.")
 
     q = db.query(QuestionBank).filter(QuestionBank.id == payload.question_id).first()
@@ -959,8 +1018,9 @@ def submit_coding_answer(
     attempt = _get_student_attempt_or_404(db, attempt_id, student)
     if attempt.status != "in_progress":
         raise HTTPException(status_code=400, detail="Examination is not in progress.")
+    exam_sub = db.query(Exam).filter(Exam.id == attempt.exam_id).first()
     now = datetime.now(timezone.utc)
-    if now > _ensure_aware_utc(attempt.expires_at) + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
+    if now > compute_attempt_hard_expiry(attempt, exam_sub) + timedelta(seconds=SUBMISSION_GRACE_SECONDS):
         raise HTTPException(status_code=400, detail="Examination time expired.")
 
     alloc = (
@@ -1019,6 +1079,52 @@ def record_monitoring_event(
 
     now = datetime.now(timezone.utc)
     attempt.last_activity_at = now
+    et = payload.event_type
+
+    req_cam = bool(getattr(attempt, "camera_proctoring_required", True)) and _effective_camera_proctoring(
+        db, exam, student.id
+    )
+    camera_only_events = {
+        "camera_started",
+        "camera_restored",
+        "camera_stopped",
+        "camera_denied",
+        "camera_obstructed",
+        "face_detected",
+        "face_restored",
+        "face_missing",
+        "prolonged_face_absence",
+        "face_off_center",
+        "multiple_faces",
+        "lighting_ok",
+        "low_light",
+        "excessive_darkness",
+        "overexposure",
+        "scene_change",
+    }
+    if not req_cam and et in camera_only_events:
+        attempt.camera_status = "not_applicable"
+        attempt.face_status = "not_applicable"
+        attempt.lighting_status = "not_applicable"
+        db.commit()
+        return {
+            "recorded": False,
+            "reason": "camera_proctoring_disabled_for_student",
+            "warning_count": int(attempt.warning_count or 0),
+            "warning_threshold": exam.warning_threshold if exam else 5,
+            "tab_switch_count": int(getattr(attempt, "tab_switch_count", 0) or 0),
+            "max_tab_switches": max(1, int(getattr(exam, "max_tab_switches", 2) or 2)) if exam else 2,
+            "is_final_warning": False,
+            "exam_terminated": False,
+            "auto_submitted": False,
+            "warning_level": 0,
+            "threshold_exceeded": False,
+            "camera_status": "not_applicable",
+            "face_status": "not_applicable",
+            "lighting_status": "not_applicable",
+            "fullscreen_active": attempt.fullscreen_active,
+            "flagged_for_review": attempt.flagged_for_review,
+        }
 
     ev = ExamMonitoringEvent(
         attempt_id=attempt.id,
@@ -1026,12 +1132,12 @@ def record_monitoring_event(
         student_id=student.id,
         event_type=payload.event_type,
         details=payload.details,
+        confidence_score=float(payload.confidence_score) if payload.confidence_score is not None else 1.0,
         duration_seconds=payload.duration_seconds,
     )
     db.add(ev)
 
     # Update live camera/face/lighting/fullscreen telemetry
-    et = payload.event_type
     if et in ("camera_started", "camera_restored", "face_detected", "face_restored", "lighting_ok"):
         attempt.camera_status = "active"
     elif et == "camera_obstructed":
@@ -1059,31 +1165,37 @@ def record_monitoring_event(
         attempt.fullscreen_active = False
 
     monitor_tab = bool(getattr(exam, "monitor_tab_switch", True)) if exam else True
+    browser_vis = bool(getattr(exam, "proctor_browser_visibility", True)) if exam else True
+    copy_paste_restrict = bool(getattr(exam, "proctor_copy_paste_restrict", True)) if exam else True
+    cam_disconnect_alert = bool(getattr(exam, "proctor_camera_disconnect_alert", True)) if exam else True
     detect_multi = bool(getattr(exam, "detect_multiple_faces", True)) if exam else True
     detect_no = bool(getattr(exam, "detect_no_face", True)) if exam else True
-    req_cam = bool(getattr(exam, "require_camera_proctoring", True)) if exam else True
+    req_fullscreen = bool(getattr(exam, "require_fullscreen", True)) if exam else True
     req_mic = bool(getattr(exam, "require_microphone", False)) if exam else False
 
     warning_events = {
-        "copy_attempt",
-        "paste_attempt",
-        "cut_attempt",
         "print_attempt",
         "screenshot_shortcut_attempt",
         "page_navigation",
         "context_menu",
         "multiple_session_detected",
-        "fullscreen_exit",
     }
+    if req_fullscreen:
+        warning_events.add("fullscreen_exit")
+    if copy_paste_restrict:
+        warning_events.update({"copy_attempt", "paste_attempt", "cut_attempt"})
     if req_cam:
-        warning_events.update({"camera_stopped", "camera_denied", "camera_obstructed", "excessive_darkness", "scene_change"})
+        if cam_disconnect_alert:
+            warning_events.update({"camera_stopped", "camera_denied", "camera_obstructed", "excessive_darkness", "scene_change"})
+        else:
+            warning_events.update({"camera_obstructed", "excessive_darkness", "scene_change"})
     if detect_no and req_cam:
         warning_events.update({"face_missing", "prolonged_face_absence", "face_off_center"})
     if detect_multi and req_cam:
         warning_events.add("multiple_faces")
-    if monitor_tab:
+    if monitor_tab or browser_vis:
         warning_events.update({"tab_switch", "visibility_hidden", "window_blur"})
-    if req_mic:
+    if req_mic and req_cam:
         warning_events.add("microphone_denied")
 
     threshold = exam.warning_threshold if exam else 5
@@ -1254,7 +1366,7 @@ def submit_exam_attempt(
     attempt = _get_student_attempt_or_404(db, attempt_id, student)
     exam = db.query(Exam).filter(Exam.id == attempt.exam_id).first()
     now = datetime.now(timezone.utc)
-    exp = _ensure_aware_utc(attempt.expires_at)
+    exp = compute_attempt_hard_expiry(attempt, exam)
 
     if attempt.status in ("submitted", "auto_submitted"):
         existing_rep = db.query(ResultReport).filter(ResultReport.attempt_id == attempt.id).first()

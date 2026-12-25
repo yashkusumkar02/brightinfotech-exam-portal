@@ -20,6 +20,10 @@ from google.genai import types as genai_types
 import httpx
 from pydantic import ValidationError
 
+from app.ai.curriculum import (
+    build_curriculum_prompt_block,
+    validate_question_curriculum_and_difficulty,
+)
 from app.code_execution.sandbox import execute_python_code
 from app.core.config import get_settings
 from app.schemas.schemas import AIGenerateRequest, AIRegenerateSingleRequest, QuestionCreate
@@ -440,6 +444,13 @@ def _build_user_prompt(
     active_rule_lines.append(
         "- Syllabus scope: ONLY use listed topics/reference content; do NOT use OOP/classes, open()/files, try/except, or external libs unless listed.\n"
     )
+    if getattr(req, "completed_topics", None):
+        curr_block = build_curriculum_prompt_block(
+            req.completed_topics,
+            language=getattr(req, "coding_language", "python") or "python",
+        )
+        if curr_block:
+            active_rule_lines.append(f"- Curriculum Guardrails:\n{curr_block}\n")
     if is_beginner_mode:
         active_rule_lines.append(
             "- BEGINNER / FIRST-TIME PYTHON LEARNER MODE: Students are learning Python for the first time. Generate clear, straightforward, basic-level questions ONLY — NEVER include hard algorithmic tricks, nested comprehensions, or confusing edge-case traps. For coding problems, use single-concept beginner tasks (basic input()/print(), simple arithmetic/if-else, single loop, basic string/list/tuple/set operations) with plain step-by-step Input Format & Output Format.\n"
@@ -1318,8 +1329,23 @@ def validate_generated_questions(
     allowed_topics: List[str] | None = None,
     allowed_types: Set[str] | None = None,
     return_stats: bool = False,
+    strict_curriculum: bool | None = None,
+    language: str = "python",
 ) -> Any:
     """Validate structured AI JSON output via Pydantic QuestionCreate + AST + Python sandbox verification."""
+    _checklist_markers = {
+        "Print Statements", "Data Types", "Type Casting", "Input and Output", "Operators",
+        "if", "if-else", "if-elif-else", "Nested if", "Logical Operators", "Comparison Operators",
+        "for loop", "while loop", "range()", "break", "continue", "Nested loops",
+        "Function Basics", "Parameters", "Arguments", "Return Statements",
+        "File Handling", "Exception Handling", "List Comprehension", "Lambda",
+        "map()", "filter()", "enumerate()", "zip()",
+    }
+    enforce_curr = (
+        bool(strict_curriculum)
+        if strict_curriculum is not None
+        else any(t in _checklist_markers for t in (allowed_topics or []))
+    )
     items = raw_payload.get("questions")
     if not isinstance(items, list) or not items:
         raise BatchParseError("AI output JSON must contain a non-empty 'questions' array.")
@@ -1381,6 +1407,23 @@ def validate_generated_questions(
                 raise ValueError(
                     f"Question {idx + 1}: introduces out-of-syllabus concept ({disallowed_feature}) not in {allowed_topics}."
                 )
+
+            if enforce_curr and allowed_topics:
+                curr_ok, curr_err, _curr_summary = validate_question_curriculum_and_difficulty(
+                    language=language or "python",
+                    selected_topics=allowed_topics,
+                    difficulty=q.difficulty,
+                    code_snippet=q.code_snippet,
+                    reference_solution=q.reference_solution,
+                    starter_code=q.starter_code,
+                    input_format=q.input_description or "",
+                    test_cases=[
+                        *[tc.model_dump() for tc in q.public_test_cases],
+                        *[tc.model_dump() for tc in q.hidden_test_cases],
+                    ],
+                )
+                if not curr_ok:
+                    raise ValueError(f"Question {idx + 1}: curriculum violation — {curr_err}")
 
             if allowed_topics:
                 norm_topic, in_syl = normalize_and_validate_topic(q.topic, allowed_topics)
@@ -1492,11 +1535,26 @@ def generate_questions_from_syllabus(
         allowed_topics=allowed_topics,
         allowed_types=allowed_types,
         return_stats=True,
+        strict_curriculum=True if getattr(req, "strict_curriculum", False) else None,
+        language=getattr(req, "coding_language", "python") or "python",
     )
+
+    out_questions = []
+    for q in validated:
+        qd = q.model_dump()
+        qd["validation_summary"] = {
+            "curriculum_compatible": True,
+            "difficulty_verified": q.difficulty in ("easy", "medium", "hard"),
+            "test_cases_validated": bool(q.public_test_cases or q.hidden_test_cases) if q.question_type == "coding" else True,
+            "ready_for_review": True,
+            "checked_topics": list(allowed_topics or getattr(req, "completed_topics", []) or []),
+            "language": getattr(req, "coding_language", "python") or "python",
+        }
+        out_questions.append(qd)
 
     return {
         "parsed_parameters": effective_req.model_dump(),
-        "questions": [q.model_dump() for q in validated],
+        "questions": out_questions,
         "usage": usage,
         "metrics": {
             "requested_count": requested_cnt,

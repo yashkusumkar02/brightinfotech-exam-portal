@@ -4,12 +4,13 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.ai.curriculum import CURRICULUM_MODULES, PRACTICE_QUESTION_TYPES, SUPPORTED_LANGUAGES
 from app.ai.practice_generator import generate_practice_questions_with_ai
-from app.ai.question_generator import AIProviderError, acquire_ai_generation_slot
+from app.ai.question_generator import AIProviderError, acquire_ai_generation_slot, compute_question_fingerprint
 from app.code_execution.sandbox import execute_python_code
 from app.core.database import get_db
 from app.models.models import (
@@ -17,18 +18,22 @@ from app.models.models import (
     Admin,
     Batch,
     BatchStudent,
+    Exam,
     InstituteSettings,
     PracticeAssignment,
     PracticeAttempt,
+    PracticeFeedback,
     PracticeHint,
     PracticeQuestion,
     PracticeSubmission,
     PracticeTestCase,
+    QuestionBank,
     Student,
 )
 from app.security.auth import get_current_admin, get_current_student
 from app.security.rate_limit import enforce_rate_limit
 from app.services.ai_provider_manager import get_ordered_provider_chain, record_provider_health
+from app.services.exam_lifecycle import IST_TZ
 
 router = APIRouter(tags=["Practice Arena"])
 
@@ -52,6 +57,13 @@ PRACTICE_TOPICS = [
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _ist_group_date(dt: Optional[datetime]) -> str:
+    ref = dt or _utcnow()
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return ref.astimezone(IST_TZ).strftime("%Y-%m-%d")
 
 
 def _normalize_output(text: str) -> str:
@@ -106,15 +118,43 @@ class PracticeSubmitRequest(BaseModel):
 
 class PracticeAIGenerateRequest(BaseModel):
     count: int = Field(default=3, ge=1, le=15)
+    language: str = Field(default="python", max_length=40)
     topic: str = Field(default="Mixed", max_length=100)
     difficulty: Literal["easy", "medium", "hard", "mixed"] = "easy"
+    question_type: str = Field(default="basic_coding", max_length=60)
+    completed_topics: List[str] = Field(default_factory=list)
     learning_stage: Literal["basics", "conditions", "loops", "functions", "lists_strings", "full"] = "loops"
     instructions: str = Field(default="", max_length=2000)
     provider_override: Optional[str] = Field(default=None, max_length=50)
-    status: Literal["draft", "published"] = "published"
+    status: Literal["draft", "published"] = "draft"
     assign_all: bool = True
     batch_ids: List[str] = Field(default_factory=list)
     student_ids: List[str] = Field(default_factory=list)
+
+
+class PracticeApproveRequest(BaseModel):
+    publish: bool = True
+    assign_all: Optional[bool] = None
+    batch_ids: Optional[List[str]] = None
+    student_ids: Optional[List[str]] = None
+
+
+class PracticeFeedbackCreate(BaseModel):
+    category: Literal[
+        "too_difficult",
+        "unfamiliar_concept",
+        "unclear_statement",
+        "incorrect_example",
+        "test_case_issue",
+        "editor_issue",
+        "other",
+    ]
+    comment: str = Field(default="", max_length=2000)
+
+
+class PracticeFeedbackReview(BaseModel):
+    status: Literal["open", "reviewed", "resolved"]
+    admin_notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 # --- Authorization & Helpers ---
@@ -234,6 +274,7 @@ def _serialize_admin_question(db: Session, q: PracticeQuestion, include_details:
 
     attempts = q.attempts or []
     submissions = q.submissions or []
+    feedbacks = q.feedbacks or []
     completed_count = sum(1 for a in attempts if a.status == "completed")
     in_progress_count = sum(1 for a in attempts if a.status == "in_progress")
     eligible_count = len(_eligible_student_ids_for_question(db, q))
@@ -246,6 +287,9 @@ def _serialize_admin_question(db: Session, q: PracticeQuestion, include_details:
         "difficulty": q.difficulty,
         "description": q.description,
         "status": q.status,
+        "is_approved": bool(getattr(q, "is_approved", True)),
+        "curriculum_topics": list(getattr(q, "curriculum_topics", None) or []),
+        "validation_summary": dict(getattr(q, "validation_summary", None) or {}),
         "assign_all": assign_all,
         "batch_ids": batch_ids,
         "batch_names": batch_names,
@@ -255,11 +299,14 @@ def _serialize_admin_question(db: Session, q: PracticeQuestion, include_details:
         "hidden_test_cases_count": sum(1 for tc in (q.test_cases or []) if tc.is_hidden),
         "hints_count": len(q.hints or []),
         "submissions_count": len(submissions),
+        "feedback_count": len(feedbacks),
+        "open_feedback_count": sum(1 for fb in feedbacks if fb.status == "open"),
         "completed_count": completed_count,
         "in_progress_count": in_progress_count,
         "published_at": q.published_at.isoformat() if q.published_at else None,
         "created_at": q.created_at.isoformat() if q.created_at else None,
         "updated_at": q.updated_at.isoformat() if q.updated_at else None,
+        "group_date": _ist_group_date(q.published_at or q.created_at),
     }
     if include_details:
         base.update({
@@ -270,6 +317,7 @@ def _serialize_admin_question(db: Session, q: PracticeQuestion, include_details:
             "example_output": q.example_output,
             "explanation": q.explanation,
             "starter_code": q.starter_code,
+            "reference_solution": getattr(q, "reference_solution", None),
             "execution_timeout_sec": q.execution_timeout_sec,
             "memory_limit_mb": q.memory_limit_mb,
             "test_cases": [
@@ -467,13 +515,24 @@ def admin_create_practice_question(
     return _serialize_admin_question(db, q, include_details=True)
 
 
+@router.get("/admin/curriculum")
+def admin_get_curriculum_metadata(_admin: Admin = Depends(get_current_admin)):
+    """Return grouped curriculum checklist, supported languages, and practice question types."""
+    return {
+        "languages": SUPPORTED_LANGUAGES,
+        "curriculum_modules": CURRICULUM_MODULES,
+        "question_types": PRACTICE_QUESTION_TYPES,
+        "practice_topics": PRACTICE_TOPICS,
+    }
+
+
 @router.post("/admin/practice/questions/ai-generate", status_code=status.HTTP_201_CREATED)
 def admin_ai_generate_practice_questions(
     payload: PracticeAIGenerateRequest,
     admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """Automatically generate & sandbox-verify Practice Arena coding questions using configured exam AI models."""
+    """Automatically generate & validate curriculum-aware Practice Arena coding questions."""
     provider_chain = get_ordered_provider_chain(
         db,
         preferred_provider=(payload.provider_override.strip().lower() if payload.provider_override else None),
@@ -495,8 +554,11 @@ def admin_ai_generate_practice_questions(
         with acquire_ai_generation_slot(max_concurrency=max_conc):
             result = generate_practice_questions_with_ai(
                 count=payload.count,
+                language=payload.language,
                 topic=payload.topic.strip() or "Mixed",
                 difficulty=payload.difficulty,
+                question_type=payload.question_type,
+                completed_topics=payload.completed_topics,
                 learning_stage=payload.learning_stage,
                 instructions=payload.instructions,
                 allowed_topics=PRACTICE_TOPICS,
@@ -518,11 +580,12 @@ def admin_ai_generate_practice_questions(
         db.commit()
         raise HTTPException(status_code=exc.status_code, detail=exc.user_message) from exc
 
+    is_pub = payload.status == "published"
     created_questions: List[Dict[str, Any]] = []
     for item in result["questions"]:
         upsert_payload = PracticeQuestionUpsert(
             title=item["title"],
-            language="python",
+            language=item.get("language", "python"),
             topic=item["topic"],
             difficulty=item["difficulty"],
             description=item["description"],
@@ -549,7 +612,7 @@ def admin_ai_generate_practice_questions(
         )
         q = PracticeQuestion(
             title=upsert_payload.title,
-            language="python",
+            language=upsert_payload.language,
             topic=upsert_payload.topic,
             difficulty=upsert_payload.difficulty,
             description=upsert_payload.description,
@@ -560,11 +623,15 @@ def admin_ai_generate_practice_questions(
             example_output=upsert_payload.example_output,
             explanation=upsert_payload.explanation,
             starter_code=upsert_payload.starter_code,
+            reference_solution=item.get("reference_solution"),
+            curriculum_topics=list(item.get("curriculum_topics") or payload.completed_topics or []),
+            validation_summary=dict(item.get("validation_summary") or {}),
+            is_approved=is_pub,
             status=upsert_payload.status,
             execution_timeout_sec=5,
             memory_limit_mb=128,
             created_by=admin.id,
-            published_at=_utcnow() if upsert_payload.status == "published" else None,
+            published_at=_utcnow() if is_pub else None,
         )
         db.add(q)
         db.flush()
@@ -597,6 +664,7 @@ def admin_ai_generate_practice_questions(
         "used_fallback": result["used_fallback"],
         "total_tokens": result["total_tokens"],
         "estimated_cost_usd": result["estimated_cost_usd"],
+        "curriculum_topics": result.get("curriculum_topics", []),
         "questions": created_questions,
     }
 
@@ -649,6 +717,264 @@ def admin_update_practice_question(
     db.commit()
     db.refresh(q)
     return _serialize_admin_question(db, q, include_details=True)
+
+
+@router.post("/admin/practice/questions/{question_id}/approve")
+def admin_approve_practice_question(
+    question_id: str,
+    payload: PracticeApproveRequest = PracticeApproveRequest(),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    q = db.query(PracticeQuestion).filter(PracticeQuestion.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Practice question not found.")
+    q.is_approved = True
+    if payload.publish:
+        q.status = "published"
+        q.published_at = q.published_at or _utcnow()
+
+    if payload.assign_all is not None or payload.batch_ids is not None or payload.student_ids is not None:
+        db.query(PracticeAssignment).filter(PracticeAssignment.question_id == q.id).delete()
+        if payload.assign_all:
+            db.add(PracticeAssignment(question_id=q.id, assignment_scope="all"))
+        for bid in dict.fromkeys(b for b in (payload.batch_ids or []) if b):
+            db.add(PracticeAssignment(question_id=q.id, assignment_scope="batch", batch_id=bid))
+        for sid in dict.fromkeys(s for s in (payload.student_ids or []) if s):
+            db.add(PracticeAssignment(question_id=q.id, assignment_scope="student", student_id=sid))
+
+    db.commit()
+    db.refresh(q)
+    return _serialize_admin_question(db, q, include_details=True)
+
+
+@router.post("/admin/practice/questions/{question_id}/regenerate")
+def admin_regenerate_practice_question(
+    question_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    q = db.query(PracticeQuestion).filter(PracticeQuestion.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Practice question not found.")
+
+    provider_chain = get_ordered_provider_chain(db)
+    if not provider_chain:
+        raise HTTPException(status_code=400, detail="No active AI provider configured.")
+
+    existing_titles = [row[0] for row in db.query(PracticeQuestion.title).all() if row[0]]
+    try:
+        with acquire_ai_generation_slot(max_concurrency=4):
+            res = generate_practice_questions_with_ai(
+                count=1,
+                language=q.language or "python",
+                topic=q.topic or "Variables",
+                difficulty=q.difficulty or "easy",
+                completed_topics=list(getattr(q, "curriculum_topics", None) or []),
+                instructions="Generate a genuinely fresh problem different from the previous version.",
+                allowed_topics=PRACTICE_TOPICS,
+                existing_titles=existing_titles,
+                provider_chain=provider_chain,
+            )
+    except AIProviderError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.user_message) from exc
+
+    item = res["questions"][0]
+    q.title = item["title"]
+    q.topic = item["topic"]
+    q.difficulty = item["difficulty"]
+    q.description = item["description"]
+    q.input_format = item["input_format"]
+    q.output_format = item["output_format"]
+    q.constraints = item["constraints"]
+    q.example_input = item["example_input"]
+    q.example_output = item["example_output"]
+    q.explanation = item["explanation"]
+    q.starter_code = item["starter_code"]
+    q.reference_solution = item.get("reference_solution")
+    q.validation_summary = dict(item.get("validation_summary") or {})
+    q.is_approved = False
+    q.status = "draft"
+    q.published_at = None
+
+    db.query(PracticeTestCase).filter(PracticeTestCase.question_id == q.id).delete()
+    db.query(PracticeHint).filter(PracticeHint.question_id == q.id).delete()
+    for idx, tc in enumerate(item["test_cases"], start=1):
+        db.add(
+            PracticeTestCase(
+                question_id=q.id,
+                input_data=tc["input_data"],
+                expected_output=tc["expected_output"],
+                is_hidden=bool(tc["is_hidden"]),
+                sort_order=idx,
+            )
+        )
+    for idx, h_txt in enumerate(item["hints"], start=1):
+        db.add(PracticeHint(question_id=q.id, hint_order=idx, hint_text=h_txt))
+
+    db.commit()
+    db.refresh(q)
+    return _serialize_admin_question(db, q, include_details=True)
+
+
+class AddToBankPayload(BaseModel):
+    exam_id: Optional[str] = None
+    marks: Optional[float] = None
+
+
+@router.post("/admin/practice/questions/{question_id}/add-to-bank")
+def admin_add_practice_question_to_bank(
+    question_id: str,
+    payload: Optional[AddToBankPayload] = Body(default=None),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Promote an approved Practice Question into the shared Question Bank for Examinations."""
+    q = db.query(PracticeQuestion).filter(PracticeQuestion.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Practice question not found.")
+    if not getattr(q, "is_approved", True):
+        raise HTTPException(status_code=400, detail="Approve the question before adding it to the Question Bank.")
+
+    target_exam = None
+    target_exam_id = payload.exam_id if payload and payload.exam_id else None
+    next_sort_order = 0
+    if target_exam_id:
+        target_exam = db.query(Exam).filter(Exam.id == target_exam_id).first()
+        if not target_exam:
+            raise HTTPException(status_code=404, detail="Target examination not found.")
+        next_sort_order = db.query(QuestionBank).filter(QuestionBank.exam_id == target_exam_id).count()
+
+    public_tcs = [
+        {"input": tc.input_data, "expected_output": tc.expected_output, "weight": 1.0}
+        for tc in (q.test_cases or [])
+        if not tc.is_hidden
+    ]
+    hidden_tcs = [
+        {"input": tc.input_data, "expected_output": tc.expected_output, "weight": 1.0}
+        for tc in (q.test_cases or [])
+        if tc.is_hidden
+    ]
+    question_text = f"{q.title}\n\n{q.description}"
+    default_marks = 5.0 if q.difficulty == "easy" else (10.0 if q.difficulty == "medium" else 15.0)
+    qb = QuestionBank(
+        exam_id=target_exam_id,
+        course_name=(
+            target_exam.course_name
+            if target_exam
+            else ("Python Programming" if (q.language or "python") == "python" else q.language.title())
+        ),
+        topic=q.topic[:150],
+        difficulty=q.difficulty,
+        question_type="coding",
+        question_text=question_text,
+        question_fingerprint=compute_question_fingerprint(question_text, None),
+        marks=float(payload.marks) if (payload and payload.marks is not None) else default_marks,
+        options=[],
+        explanation=q.explanation,
+        starter_code=q.starter_code,
+        reference_solution=getattr(q, "reference_solution", None),
+        constraints=q.constraints,
+        input_description=q.input_format,
+        output_description=q.output_format,
+        public_test_cases=public_tcs,
+        hidden_test_cases=hidden_tcs,
+        execution_timeout_sec=q.execution_timeout_sec,
+        memory_limit_mb=q.memory_limit_mb,
+        validation_summary=getattr(q, "validation_summary", None) or {},
+        sort_order=next_sort_order,
+        is_ai_generated=True,
+        is_approved=True,
+        created_by=admin.id,
+    )
+    db.add(qb)
+    db.commit()
+    db.refresh(qb)
+    return {"message": "Added to Question Bank.", "question_bank_id": qb.id, "exam_id": target_exam_id}
+
+
+@router.get("/admin/practice/feedback")
+def admin_list_practice_feedback(
+    question_id: Optional[str] = Query(default=None),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    query = db.query(PracticeFeedback).order_by(PracticeFeedback.created_at.desc())
+    if question_id:
+        query = query.filter(PracticeFeedback.question_id == question_id)
+    rows = query.all()
+    q_ids = list({r.question_id for r in rows})
+    s_ids = list({r.student_id for r in rows})
+    q_map = {q.id: q for q in db.query(PracticeQuestion).filter(PracticeQuestion.id.in_(q_ids)).all()} if q_ids else {}
+    s_map = {s.id: s for s in db.query(Student).filter(Student.id.in_(s_ids)).all()} if s_ids else {}
+    return [
+        {
+            "id": r.id,
+            "question_id": r.question_id,
+            "question_title": q_map[r.question_id].title if r.question_id in q_map else "Question",
+            "student_id": r.student_id,
+            "student_name": s_map[r.student_id].full_name if r.student_id in s_map else "Student",
+            "student_code": s_map[r.student_id].student_code if r.student_id in s_map else "",
+            "category": r.category,
+            "comment": r.comment,
+            "status": r.status,
+            "admin_notes": r.admin_notes,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.put("/admin/practice/feedback/{feedback_id}")
+def admin_update_practice_feedback(
+    feedback_id: str,
+    payload: PracticeFeedbackReview,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    fb = db.query(PracticeFeedback).filter(PracticeFeedback.id == feedback_id).first()
+    if not fb:
+        raise HTTPException(status_code=404, detail="Feedback record not found.")
+    fb.status = payload.status
+    if payload.admin_notes is not None:
+        fb.admin_notes = payload.admin_notes.strip()
+    db.commit()
+    db.refresh(fb)
+    return {"id": fb.id, "status": fb.status, "admin_notes": fb.admin_notes}
+
+
+class PracticeBulkStatusRequest(BaseModel):
+    question_ids: List[str] = Field(..., min_length=1)
+    status: Literal["published", "draft"]
+
+
+@router.post("/admin/practice/questions/bulk-status")
+def admin_bulk_update_practice_status(
+    payload: PracticeBulkStatusRequest,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Publish or unpublish multiple practice questions (e.g., an entire day group) at once."""
+    unique_ids = list(dict.fromkeys(qid for qid in payload.question_ids if qid))
+    rows = db.query(PracticeQuestion).filter(PracticeQuestion.id.in_(unique_ids)).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="No matching practice questions found.")
+
+    now_utc = _utcnow()
+    updated_ids: List[str] = []
+    for q in rows:
+        q.status = payload.status
+        if payload.status == "published":
+            q.is_approved = True
+            q.published_at = q.published_at or now_utc
+        updated_ids.append(q.id)
+
+    db.commit()
+    return {
+        "updated_count": len(updated_ids),
+        "status": payload.status,
+        "question_ids": updated_ids,
+    }
 
 
 @router.post("/admin/practice/questions/{question_id}/publish")
@@ -1071,6 +1397,7 @@ def student_get_practice_question(
             "example_output": q.example_output,
             "explanation": q.explanation,
             "starter_code": q.starter_code,
+            "curriculum_topics": list(getattr(q, "curriculum_topics", None) or []),
             "public_test_cases": public_test_cases,
             "total_test_cases": len(q.test_cases or []),
             "hidden_test_cases_count": sum(1 for t in (q.test_cases or []) if t.is_hidden),
@@ -1300,3 +1627,36 @@ def student_list_practice_submissions(
         }
         for s in subs
     ]
+
+
+@router.post("/student/practice/questions/{question_id}/feedback", status_code=status.HTTP_201_CREATED)
+def student_submit_practice_feedback(
+    question_id: str,
+    payload: PracticeFeedbackCreate,
+    student: Student = Depends(get_current_student),
+    db: Session = Depends(get_db),
+):
+    q = db.query(PracticeQuestion).filter(PracticeQuestion.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Practice question not found.")
+    allowed, _ = _student_has_access(db, q, student)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="You do not have access to this practice question.")
+    fb = PracticeFeedback(
+        question_id=q.id,
+        student_id=student.id,
+        category=payload.category,
+        comment=(payload.comment or "").strip(),
+        status="open",
+    )
+    db.add(fb)
+    db.commit()
+    db.refresh(fb)
+    return {
+        "id": fb.id,
+        "question_id": fb.question_id,
+        "category": fb.category,
+        "comment": fb.comment,
+        "status": fb.status,
+        "created_at": fb.created_at.isoformat() if fb.created_at else None,
+    }

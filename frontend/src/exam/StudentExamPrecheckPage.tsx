@@ -17,6 +17,8 @@ export const StudentExamPrecheckPage: React.FC = () => {
   const [accessCode, setAccessCode] = useState('');
   const [consentChecked, setConsentChecked] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
+  const [lightingBlockedNotice, setLightingBlockedNotice] = useState(false);
+  const [softBackdrop, setSoftBackdrop] = useState(false);
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'requesting' | 'granted' | 'denied'>('idle');
   const [frameCheck, setFrameCheck] = useState<FrameProctoringResult | null>(null);
   const [starting, setStarting] = useState(false);
@@ -55,8 +57,10 @@ export const StudentExamPrecheckPage: React.FC = () => {
 
   const requireCamera = info ? info.require_camera_proctoring !== false : true;
   const requireMicrophone = Boolean(info?.require_microphone);
+  void lightingBlockedNotice;
 
   const requestCameraPreview = async () => {
+    if (!requireCamera) return;
     setCameraStatus('requesting');
     try {
       // Request video (and audio ONLY when administrator explicitly requires microphone on this exam)
@@ -75,6 +79,7 @@ export const StudentExamPrecheckPage: React.FC = () => {
       );
     } catch {
       setCameraReady(false);
+      setLightingBlockedNotice(false);
       setCameraStatus('denied');
       setFrameCheck(null);
       showToast(
@@ -180,7 +185,7 @@ export const StudentExamPrecheckPage: React.FC = () => {
             <p className="text-sm text-slate-500">
               {info.course_name} • {info.exam_date} • {info.duration_minutes} Minutes • {info.total_marks} Marks
               {info.total_questions ? ` • ${info.total_questions} Questions` : ''}
-              {info.latest_start_time ? ` • Latest Start: ${String(info.latest_start_time).slice(0, 5)} IST` : ''}
+              {info.end_time ? ` • Hard Close: ${String(info.end_time).slice(0, 5)} IST (auto-submits when window closes)` : ''}
             </p>
           </div>
           <span className="px-3 py-1 h-fit rounded-full bg-indigo-100 text-indigo-700 text-xs font-semibold uppercase">
@@ -199,10 +204,14 @@ export const StudentExamPrecheckPage: React.FC = () => {
           <ShieldAlert className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
           <div>
             <strong className="block mb-0.5">Proctoring &amp; Privacy Disclosure</strong>
-            {info.camera_privacy_notice ||
+            {!requireCamera ? (
+              'Standard Examination Mode: Webcam proctoring is disabled for your session. Browser integrity rules (fullscreen & tab focus) still apply.'
+            ) : (
+              info.camera_privacy_notice ||
               (requireMicrophone
                 ? 'Webcam video and microphone checks are enabled for this examination alongside browser integrity monitoring.'
-                : 'Webcam video preview (without audio/microphone) is used locally during the exam alongside browser integrity monitoring.')}
+                : 'Webcam video preview (without audio/microphone) is used locally during the exam alongside browser integrity monitoring.')
+            )}
             {info.capture_evidence && (
               <span className="block mt-1 font-medium">
                 Note: Periodic anomaly snapshots are enabled by your administrator and stored securely for review.
@@ -237,76 +246,131 @@ export const StudentExamPrecheckPage: React.FC = () => {
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="font-semibold text-sm flex items-center gap-2">
-              <Camera className="w-4 h-4 text-indigo-600" />{' '}
-              {requireMicrophone ? 'Webcam & Microphone Check' : 'Webcam Check (Video Only)'}
-            </h2>
-            <span
-              className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
-                !requireCamera
-                  ? 'bg-emerald-100 text-emerald-700'
-                  : cameraStatus === 'granted'
-                  ? 'bg-emerald-100 text-emerald-700'
-                  : cameraStatus === 'denied'
-                  ? 'bg-rose-100 text-rose-700'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {!requireCamera
-                ? 'Camera Optional'
-                : cameraStatus === 'granted'
-                ? 'Camera Active'
-                : cameraStatus === 'denied'
-                ? 'Permission Denied'
-                : 'Not Connected'}
-            </span>
-          </div>
-
-          <div className="aspect-video rounded-xl bg-slate-950 overflow-hidden flex items-center justify-center relative">
-            <video ref={videoRef} autoPlay playsInline muted className={`w-full h-full object-cover ${cameraReady ? 'block' : 'hidden'}`} />
-            {!cameraReady && (
-              <div className="text-center text-slate-400 text-xs space-y-2 p-4">
-                <VideoOff className="w-8 h-8 mx-auto opacity-60" />
+        {!requireCamera ? (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/60 p-5 shadow-sm flex flex-col justify-between space-y-4">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-semibold text-sm flex items-center gap-2">
+                  <VideoOff className="w-4 h-4 text-emerald-600" /> Standard Examination (Camera Disabled)
+                </h2>
+                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700">
+                  Camera Not Required
+                </span>
+              </div>
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-4 text-xs text-emerald-900 dark:text-emerald-200 space-y-2 leading-relaxed">
+                <p className="font-semibold">Your administrator has configured this session without webcam proctoring.</p>
                 <p>
-                  {cameraStatus === 'denied'
-                    ? 'Camera permission was blocked. Click the lock/camera icon in your browser address bar, allow access, and retry.'
-                    : requireCamera
-                    ? 'Click "Enable Camera Preview" below to verify webcam access.'
-                    : 'Camera proctoring is optional for this exam, or click below to preview.'}
+                  No camera or microphone permissions will be requested before or during this exam. Focus on the instructions and enter your access code on the right to begin.
                 </p>
+              </div>
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Fullscreen and tab-switch rules configured by the instructor remain active.
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-sm space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-semibold text-sm flex items-center gap-2">
+                <Camera className="w-4 h-4 text-indigo-600" />{' '}
+                {requireMicrophone ? 'Webcam & Microphone Check' : 'Webcam Check (Video Only)'}
+              </h2>
+              <span
+                className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
+                  cameraStatus === 'granted'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : cameraStatus === 'denied'
+                    ? 'bg-rose-100 text-rose-700'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {cameraStatus === 'granted'
+                  ? 'Camera Active'
+                  : cameraStatus === 'denied'
+                  ? 'Permission Denied'
+                  : 'Not Connected'}
+              </span>
+            </div>
+
+            <div className="aspect-video rounded-xl bg-slate-950 overflow-hidden flex items-center justify-center relative">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                style={
+                  frameCheck?.framingTransform
+                    ? {
+                        transform: `scale(${frameCheck.framingTransform.scale}) translate(${frameCheck.framingTransform.translateXPercent}%, ${frameCheck.framingTransform.translateYPercent}%)`,
+                      }
+                    : undefined
+                }
+                className={`w-full h-full object-cover transition-transform duration-500 ease-out ${cameraReady ? 'block' : 'hidden'}`}
+              />
+              {cameraReady && softBackdrop && (
+                <div
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background:
+                      'radial-gradient(ellipse 36% 48% at 50% 44%, transparent 56%, rgba(15, 23, 42, 0.72) 100%)',
+                    backdropFilter: 'blur(3px)',
+                  }}
+                />
+              )}
+              {cameraReady && (
+                <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-center justify-between text-[10px] font-semibold">
+                  <span className="px-2 py-0.5 rounded bg-black/60 text-white">
+                    {frameCheck?.faceStatus === 'single_face' ? 'Head & Shoulders Centered' : 'Center Yourself in View'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSoftBackdrop((v) => !v)}
+                    className="pointer-events-auto px-2 py-0.5 rounded bg-black/65 hover:bg-black/80 text-white border border-white/20"
+                  >
+                    {softBackdrop ? 'Normal Preview' : 'Soft Background'}
+                  </button>
+                </div>
+              )}
+              {!cameraReady && (
+                <div className="text-center text-slate-400 text-xs space-y-2 p-4">
+                  <VideoOff className="w-8 h-8 mx-auto opacity-60" />
+                  <p>
+                    {cameraStatus === 'denied'
+                      ? 'Camera permission was blocked. Click the lock/camera icon in your browser address bar, allow access, and retry.'
+                      : 'Click "Enable Camera Preview" below to verify webcam access.'}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={requestCameraPreview}
+              className="w-full rounded-xl border border-indigo-600 text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950 py-2 text-sm font-semibold transition"
+            >
+              {cameraReady ? 'Re-check Camera' : 'Enable Camera Preview'}
+            </button>
+
+            {frameCheck?.frameReady && (
+              <div
+                className={`rounded-xl p-3 text-xs space-y-1.5 border ${
+                  lightingBlocked
+                    ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-200'
+                    : frameCheck.lightingStatus === 'low_light' || frameCheck.lightingStatus === 'overexposed' || frameCheck.faceStatus === 'no_face'
+                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-200'
+                }`}
+              >
+                <div className="flex flex-wrap gap-2 font-semibold">
+                  <span>Lighting: {frameCheck.lightingStatus.replace('_', ' ')}</span>
+                  <span>•</span>
+                  <span>Face: {frameCheck.faceStatus.replace('_', ' ')}</span>
+                </div>
+                <p>{frameCheck.message}</p>
               </div>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={requestCameraPreview}
-            className="w-full rounded-xl border border-indigo-600 text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950 py-2 text-sm font-semibold transition"
-          >
-            {cameraReady ? 'Re-check Camera' : 'Enable Camera Preview'}
-          </button>
-
-          {frameCheck?.frameReady && (
-            <div
-              className={`rounded-xl p-3 text-xs space-y-1.5 border ${
-                lightingBlocked
-                  ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-200'
-                  : frameCheck.lightingStatus === 'low_light' || frameCheck.lightingStatus === 'overexposed' || frameCheck.faceStatus === 'no_face'
-                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200'
-                  : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-200'
-              }`}
-            >
-              <div className="flex flex-wrap gap-2 font-semibold">
-                <span>Lighting: {frameCheck.lightingStatus.replace('_', ' ')}</span>
-                <span>•</span>
-                <span>Face: {frameCheck.faceStatus.replace('_', ' ')}</span>
-              </div>
-              <p>{frameCheck.message}</p>
-            </div>
-          )}
-        </div>
+        )}
 
         <form
           onSubmit={handleStartExam}
@@ -336,7 +400,9 @@ export const StudentExamPrecheckPage: React.FC = () => {
                 className="mt-0.5"
               />
               <span>
-                {requireMicrophone
+                {!requireCamera
+                  ? 'I acknowledge the examination rules and browser integrity monitoring for this session.'
+                  : requireMicrophone
                   ? 'I consent to live webcam and microphone monitoring and browser integrity monitoring during this examination.'
                   : 'I consent to live webcam preview (no video recording, no microphone audio) and browser integrity monitoring during this examination.'}
               </span>

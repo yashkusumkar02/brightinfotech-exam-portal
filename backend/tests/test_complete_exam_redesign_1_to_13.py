@@ -1,7 +1,7 @@
 """Complete Automated Verification Suite for Modules 1-13 (Tests 1-15)."""
 
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import sys
@@ -429,7 +429,7 @@ def test_redesign_30_students_pregeneration_failover_ist_and_zero_student_ai(mon
 
 
 def test_ist_window_latest_start_time_enforcement(monkeypatch):
-    """TEST 7: Exam scheduled 09:00-23:00 IST with 60m duration allows 09:00-22:00 IST and rejects 22:01 IST."""
+    """TEST 7: Hard end-time cutoff (e.g. 14:30-15:30 IST): late login at 15:00 gets 30m capped at 15:30, and exam auto-completes past 15:30."""
     admin_hdrs = _admin_headers()
 
     monkeypatch.setattr("app.ai.question_generator._call_llm_provider", lambda *_a, **_kw: _make_bank_chunk_payload(99))
@@ -450,18 +450,18 @@ def test_ist_window_latest_start_time_enforcement(monkeypatch):
         },
     ).json()["student"]
 
-    today_ist = datetime.now(IST_TZ).date()
+    tomorrow_ist = (datetime.now(IST_TZ) + timedelta(days=1)).date()
     ex = client.post(
         "/api/v1/admin/exams",
         headers=admin_hdrs,
         json={
-            "title": "IST Boundary Window Exam",
+            "title": "IST Hard End-Time Window Exam",
             "course_name": "Python Programming",
             "student_ids": [stu["id"]],
             "syllabus_topics": ["Variables", "Loops", "Functions"],
-            "exam_date": str(today_ist),
-            "start_time": "09:00:00",
-            "end_time": "23:00:00",
+            "exam_date": str(tomorrow_ist),
+            "start_time": "14:30:00",
+            "end_time": "15:30:00",
             "duration_minutes": 60,
             "total_marks": 10,
             "passing_percentage": 40,
@@ -472,7 +472,7 @@ def test_ist_window_latest_start_time_enforcement(monkeypatch):
     )
     assert ex.status_code == 201, ex.text
     ex_id = ex.json()["id"]
-    assert ex.json()["latest_start_time"].startswith("22:00")
+    assert ex.json()["latest_start_time"].startswith("14:30")
 
     gen_ist = client.post(f"/api/v1/admin/exams/{ex_id}/generate-papers", headers=admin_hdrs, json={"background": False})
     assert gen_ist.status_code == 200 and gen_ist.json()["papers_ready"] is True, gen_ist.json()
@@ -480,26 +480,29 @@ def test_ist_window_latest_start_time_enforcement(monkeypatch):
     code = client.get(f"/api/v1/admin/exams/{ex_id}/codes", headers=admin_hdrs).json()["codes"][0]["access_code"]
     s_hdrs = _student_headers("ist_win_stu", "PassIST!123")
 
-    # 22:01 IST MUST be rejected with clear latest-start-time error!
-    late_ist = datetime(today_ist.year, today_ist.month, today_ist.day, 22, 1, 0, tzinfo=IST_TZ)
-    with patch("app.api.student_exam._current_ist_now", return_value=late_ist):
-        late_resp = client.post(
-            f"/api/v1/student/exams/{ex_id}/start",
-            headers=s_hdrs,
-            json={"access_code": code, "camera_consent_given": True},
-        )
-        assert late_resp.status_code == 403
-        assert "22:00 ist" in late_resp.json()["detail"].lower()
-
-    # 22:00 IST (exact boundary) MUST succeed!
-    exact_ist = datetime(today_ist.year, today_ist.month, today_ist.day, 22, 0, 0, tzinfo=IST_TZ)
-    with patch("app.api.student_exam._current_ist_now", return_value=exact_ist):
+    # 15:00 IST (30m late login inside 14:30-15:30 IST window) MUST succeed with remaining_seconds capped at 1800s (ends 15:30 IST)!
+    late_join_ist = datetime(tomorrow_ist.year, tomorrow_ist.month, tomorrow_ist.day, 15, 0, 0, tzinfo=IST_TZ)
+    with patch("app.api.student_exam._current_ist_now", return_value=late_join_ist):
         ok_resp = client.post(
             f"/api/v1/student/exams/{ex_id}/start",
             headers=s_hdrs,
             json={"access_code": code, "camera_consent_given": True},
         )
         assert ok_resp.status_code == 200, ok_resp.text
+        body = ok_resp.json()
+        assert body["remaining_seconds"] == 1800
+        start_dt = datetime.fromisoformat(body["started_at"].replace("Z", "+00:00"))
+        exp_dt = datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
+        assert 1795 <= int((exp_dt - start_dt).total_seconds()) <= 1800
+
+    # Past 15:30 IST (+grace): exam automatically transitions to 'completed' and auto-submits the attempt!
+    past_end_ist = datetime(tomorrow_ist.year, tomorrow_ist.month, tomorrow_ist.day, 15, 31, 0, tzinfo=IST_TZ)
+    with patch("app.api.student_exam._current_ist_now", return_value=past_end_ist):
+        dash = client.get("/api/v1/student/dashboard", headers=s_hdrs).json()
+        comp_item = next((c for c in dash["completed_exams"] if c["id"] == ex_id), None)
+        assert comp_item is not None, dash
+        assert comp_item["status"] == "completed"
+        assert comp_item["attempt_status"] == "auto_submitted"
 
 
 def test_coding_reference_mismatch_retries_same_provider_without_falsely_failing_health(monkeypatch):

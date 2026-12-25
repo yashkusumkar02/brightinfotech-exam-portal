@@ -258,7 +258,9 @@ class StudentQuestionView(BaseModel):
 class AIGenerateRequest(BaseModel):
     syllabus_prompt: Optional[str] = None
     course_name: str = "Python Programming"
+    coding_language: str = "python"
     completed_topics: List[str] = Field(default_factory=list)
+    strict_curriculum: bool = False
     syllabus_text: Optional[str] = None
     difficulty: Literal["easy", "medium", "hard", "mixed"] = "medium"
     mcq_count: int = Field(default=5, ge=0, le=100)
@@ -306,9 +308,12 @@ class ExamCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     description: Optional[str] = None
     course_name: str = "Python Programming"
+    coding_language: str = "python"
     batch_id: Optional[str] = None
     batch_ids: List[str] = Field(default_factory=list)
     student_ids: List[str] = Field(default_factory=list)
+    excluded_student_ids: List[str] = Field(default_factory=list)
+    proctoring_student_ids: Optional[List[str]] = None
     syllabus_topics: List[str] = Field(default_factory=list)
     syllabus_text: Optional[str] = None
     exam_date: date
@@ -346,6 +351,10 @@ class ExamCreate(BaseModel):
     detect_no_face: bool = True
     require_microphone: bool = False
     capture_evidence: bool = False
+    proctor_browser_visibility: bool = True
+    proctor_copy_paste_restrict: bool = True
+    proctor_camera_disconnect_alert: bool = True
+    proctor_auto_submit_timer: bool = True
     evidence_retention_days: int = Field(default=30, ge=1, le=365)
     allow_question_pool_reuse: bool = True
     max_tokens_budget: Optional[int] = Field(default=200000, ge=5000, le=5000000)
@@ -362,9 +371,12 @@ class ExamUpdate(BaseModel):
     title: Optional[str] = Field(default=None, min_length=3, max_length=255)
     description: Optional[str] = None
     course_name: Optional[str] = None
+    coding_language: Optional[str] = None
     batch_id: Optional[str] = None
     batch_ids: Optional[List[str]] = None
     student_ids: Optional[List[str]] = None
+    excluded_student_ids: Optional[List[str]] = None
+    proctoring_student_ids: Optional[List[str]] = None
     syllabus_topics: Optional[List[str]] = None
     syllabus_text: Optional[str] = None
     exam_date: Optional[date] = None
@@ -402,6 +414,10 @@ class ExamUpdate(BaseModel):
     detect_no_face: Optional[bool] = None
     require_microphone: Optional[bool] = None
     capture_evidence: Optional[bool] = None
+    proctor_browser_visibility: Optional[bool] = None
+    proctor_copy_paste_restrict: Optional[bool] = None
+    proctor_camera_disconnect_alert: Optional[bool] = None
+    proctor_auto_submit_timer: Optional[bool] = None
     evidence_retention_days: Optional[int] = Field(default=None, ge=1, le=365)
     allow_question_pool_reuse: Optional[bool] = None
     max_tokens_budget: Optional[int] = Field(default=None, ge=5000, le=5000000)
@@ -422,10 +438,13 @@ class ExamOut(BaseModel):
     title: str
     description: Optional[str]
     course_name: str
+    coding_language: str = "python"
     batch_id: Optional[str]
     batch_ids: List[str] = Field(default_factory=list)
     batch_name: Optional[str] = None
     assigned_student_ids: List[str] = Field(default_factory=list)
+    proctoring_enabled_student_ids: List[str] = Field(default_factory=list)
+    proctoring_disabled_student_ids: List[str] = Field(default_factory=list)
     syllabus_topics: List[str]
     has_syllabus_document: bool = False
     exam_date: date
@@ -463,6 +482,10 @@ class ExamOut(BaseModel):
     detect_no_face: bool = True
     require_microphone: bool = False
     capture_evidence: bool = False
+    proctor_browser_visibility: bool = True
+    proctor_copy_paste_restrict: bool = True
+    proctor_camera_disconnect_alert: bool = True
+    proctor_auto_submit_timer: bool = True
     evidence_retention_days: int = 30
     allow_question_pool_reuse: bool = True
     max_tokens_budget: int = 200000
@@ -550,7 +573,50 @@ class MonitoringEventRequest(BaseModel):
         "multiple_session_detected",
     ]
     duration_seconds: int = Field(default=0, ge=0, le=86400)
+    confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     details: Dict[str, Any] = Field(default_factory=dict)
+
+
+class MonitoringEventReviewRequest(BaseModel):
+    review_status: Literal["pending", "confirmed", "dismissed"]
+    review_notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class ExamBankQuestionUpdate(BaseModel):
+    question_text: Optional[str] = Field(default=None, min_length=3)
+    topic: Optional[str] = None
+    difficulty: Optional[Literal["easy", "medium", "hard"]] = None
+    question_type: Optional[QuestionTypeLiteral] = None
+    code_snippet: Optional[str] = None
+    marks: Optional[float] = Field(default=None, gt=0)
+    options: Optional[List[str]] = None
+    correct_answer: Optional[str] = None
+    explanation: Optional[str] = None
+    starter_code: Optional[str] = None
+    reference_solution: Optional[str] = None
+    input_description: Optional[str] = None
+    output_description: Optional[str] = None
+    constraints: Optional[str] = None
+    public_test_cases: Optional[List[TestCaseItem]] = None
+    hidden_test_cases: Optional[List[TestCaseItem]] = None
+
+
+class ExamBankReorderRequest(BaseModel):
+    question_ids: List[str] = Field(min_length=1)
+
+
+class ExamAssignmentsPutRequest(BaseModel):
+    assign_all: bool = False
+    batch_ids: List[str] = Field(default_factory=list)
+    student_ids: List[str] = Field(default_factory=list)
+    excluded_student_ids: List[str] = Field(default_factory=list)
+    proctoring_enabled_student_ids: Optional[List[str]] = None
+    default_camera_proctoring: Optional[bool] = None
+
+
+class ExamProctoringStudentsPutRequest(BaseModel):
+    student_settings: Dict[str, bool] = Field(default_factory=dict)
+    select_all: Optional[bool] = None
 
 
 class EvidenceUploadRequest(BaseModel):

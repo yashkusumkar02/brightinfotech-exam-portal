@@ -414,3 +414,28 @@ def test_practice_ai_rejects_split_and_space_separated_input_before_lists_stage(
     assert data["generated_count"] == 1
     assert data["questions"][0]["title"] == "Largest of Three Separate Lines Beginner"
     assert "4\n9\n2" in data["questions"][0]["example_input"]
+
+    # Day-wise bulk unpublish -> draft, then bulk publish -> published
+    q_list = client.get("/api/v1/admin/practice/questions", headers=admin_hdrs).json()
+    q_ids = [item["id"] for item in q_list]
+    assert q_list[0].get("group_date") is not None
+
+    bulk_unpub = client.post(
+        "/api/v1/admin/practice/questions/bulk-status",
+        headers=admin_hdrs,
+        json={"question_ids": q_ids, "status": "draft"},
+    )
+    assert bulk_unpub.status_code == 200
+    assert bulk_unpub.json()["updated_count"] == len(q_ids)
+    assert all(
+        item["status"] == "draft"
+        for item in client.get("/api/v1/admin/practice/questions", headers=admin_hdrs).json()
+    )
+
+    bulk_pub = client.post(
+        "/api/v1/admin/practice/questions/bulk-status",
+        headers=admin_hdrs,
+        json={"question_ids": q_ids, "status": "published"},
+    )
+    assert bulk_pub.status_code == 200
+    assert bulk_pub.json()["updated_count"] == len(q_ids)

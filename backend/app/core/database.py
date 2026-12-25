@@ -146,6 +146,18 @@ def init_db() -> None:
             "archived_at": "ALTER TABLE exams ADD COLUMN archived_at TIMESTAMP",
             "archived_by": "ALTER TABLE exams ADD COLUMN archived_by VARCHAR(36)",
             "pre_archive_status": "ALTER TABLE exams ADD COLUMN pre_archive_status VARCHAR(20)",
+            "coding_language": "ALTER TABLE exams ADD COLUMN coding_language VARCHAR(40) NOT NULL DEFAULT 'python'",
+            "proctor_browser_visibility": "ALTER TABLE exams ADD COLUMN proctor_browser_visibility BOOLEAN NOT NULL DEFAULT TRUE",
+            "proctor_copy_paste_restrict": "ALTER TABLE exams ADD COLUMN proctor_copy_paste_restrict BOOLEAN NOT NULL DEFAULT TRUE",
+            "proctor_camera_disconnect_alert": "ALTER TABLE exams ADD COLUMN proctor_camera_disconnect_alert BOOLEAN NOT NULL DEFAULT TRUE",
+            "proctor_auto_submit_timer": "ALTER TABLE exams ADD COLUMN proctor_auto_submit_timer BOOLEAN NOT NULL DEFAULT TRUE",
+        },
+    )
+    _ensure_columns(
+        inspector,
+        "exam_assignments",
+        {
+            "camera_proctoring_enabled": "ALTER TABLE exam_assignments ADD COLUMN camera_proctoring_enabled BOOLEAN NOT NULL DEFAULT TRUE",
         },
     )
     _ensure_columns(
@@ -154,6 +166,21 @@ def init_db() -> None:
         {
             "exam_id": "ALTER TABLE exam_monitoring_events ADD COLUMN exam_id VARCHAR(36)",
             "duration_seconds": "ALTER TABLE exam_monitoring_events ADD COLUMN duration_seconds INTEGER NOT NULL DEFAULT 0",
+            "confidence_score": "ALTER TABLE exam_monitoring_events ADD COLUMN confidence_score FLOAT NOT NULL DEFAULT 1.0",
+            "review_status": "ALTER TABLE exam_monitoring_events ADD COLUMN review_status VARCHAR(30) NOT NULL DEFAULT 'pending'",
+            "review_notes": "ALTER TABLE exam_monitoring_events ADD COLUMN review_notes TEXT",
+            "reviewed_by": "ALTER TABLE exam_monitoring_events ADD COLUMN reviewed_by VARCHAR(36)",
+            "reviewed_at": "ALTER TABLE exam_monitoring_events ADD COLUMN reviewed_at TIMESTAMP",
+        },
+    )
+    _ensure_columns(
+        inspector,
+        "practice_questions",
+        {
+            "curriculum_topics": "ALTER TABLE practice_questions ADD COLUMN curriculum_topics JSON NOT NULL DEFAULT '[]'",
+            "validation_summary": "ALTER TABLE practice_questions ADD COLUMN validation_summary JSON NOT NULL DEFAULT '{}'",
+            "reference_solution": "ALTER TABLE practice_questions ADD COLUMN reference_solution TEXT",
+            "is_approved": "ALTER TABLE practice_questions ADD COLUMN is_approved BOOLEAN NOT NULL DEFAULT TRUE",
         },
     )
     _ensure_columns(
@@ -200,6 +227,8 @@ def init_db() -> None:
             "output_description": "ALTER TABLE question_bank ADD COLUMN output_description TEXT",
             "syllabus_topic_verified": "ALTER TABLE question_bank ADD COLUMN syllabus_topic_verified BOOLEAN NOT NULL DEFAULT TRUE",
             "validation_status": "ALTER TABLE question_bank ADD COLUMN validation_status VARCHAR(20) NOT NULL DEFAULT 'valid'",
+            "validation_summary": "ALTER TABLE question_bank ADD COLUMN validation_summary JSON NOT NULL DEFAULT '{}'",
+            "sort_order": "ALTER TABLE question_bank ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
         },
     )
     _ensure_columns(
@@ -223,6 +252,7 @@ def init_db() -> None:
             "flagged_for_review": "ALTER TABLE exam_attempts ADD COLUMN flagged_for_review BOOLEAN NOT NULL DEFAULT FALSE",
             "tab_switch_count": "ALTER TABLE exam_attempts ADD COLUMN tab_switch_count INTEGER NOT NULL DEFAULT 0",
             "termination_reason": "ALTER TABLE exam_attempts ADD COLUMN termination_reason TEXT",
+            "camera_proctoring_required": "ALTER TABLE exam_attempts ADD COLUMN camera_proctoring_required BOOLEAN NOT NULL DEFAULT TRUE",
         },
     )
     _ensure_columns(

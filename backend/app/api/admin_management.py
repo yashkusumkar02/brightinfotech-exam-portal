@@ -48,6 +48,7 @@ from app.services.ai_provider_manager import (
     serialize_provider_config,
     update_single_provider_config,
 )
+from app.services.exam_lifecycle import sync_expired_exams
 
 router = APIRouter(prefix="/admin", tags=["Admin Management"])
 
@@ -84,6 +85,7 @@ def get_admin_overview(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db)
     total_students = db.query(func.count(Student.id)).scalar() or 0
     active_students = db.query(func.count(Student.id)).filter(Student.is_active.is_(True)).scalar() or 0
     total_batches = db.query(func.count(Batch.id)).scalar() or 0

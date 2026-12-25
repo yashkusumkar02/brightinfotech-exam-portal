@@ -9,11 +9,15 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPExcepti
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.ai.curriculum import validate_question_curriculum_and_difficulty
 from app.ai.question_generator import (
     AIProviderError,
     _resolve_model_for_provider,
+    _validate_coding_io_format,
     compute_question_fingerprint,
     generate_questions_from_syllabus,
+    sanitize_coding_starter_code,
+    validate_coding_reference_solution,
 )
 from app.ai.syllabus_parser import extract_syllabus_document_text
 from app.core.config import get_settings
@@ -43,10 +47,15 @@ from app.models.models import (
 )
 from app.schemas.schemas import (
     AIGenerateRequest,
+    ExamAssignmentsPutRequest,
+    ExamBankQuestionUpdate,
+    ExamBankReorderRequest,
     ExamCreate,
     ExamOut,
+    ExamProctoringStudentsPutRequest,
     ExamUpdate,
     GeneratePapersRequest,
+    MonitoringEventReviewRequest,
     PermanentDeleteExamRequest,
     RegenerateStudentPaperRequest,
 )
@@ -71,6 +80,7 @@ from app.services.proctoring_analyzer import (
     build_full_exam_report,
     build_individual_student_report_pdf,
 )
+from app.services.exam_lifecycle import sync_expired_exams
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 router = APIRouter(prefix="/admin", tags=["Admin Exams & Results"])
@@ -177,6 +187,8 @@ def _validate_exam_configuration(
 def _serialize_exam(db: Session, exam: Exam) -> ExamOut:
     assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
     assigned_sids = [a.student_id for a in assignments]
+    proc_enabled_sids = [a.student_id for a in assignments if getattr(a, "camera_proctoring_enabled", True)]
+    proc_disabled_sids = [a.student_id for a in assignments if not getattr(a, "camera_proctoring_enabled", True)]
     assigned_cnt = len(assigned_sids)
     allocated_cnt = (
         db.query(ExamQuestionAllocation.student_id)
@@ -200,10 +212,13 @@ def _serialize_exam(db: Session, exam: Exam) -> ExamOut:
         title=exam.title,
         description=exam.description,
         course_name=exam.course_name,
+        coding_language=getattr(exam, "coding_language", "python") or "python",
         batch_id=exam.batch_id,
         batch_ids=batch_ids_list,
         batch_name=batch_name,
         assigned_student_ids=assigned_sids,
+        proctoring_enabled_student_ids=proc_enabled_sids,
+        proctoring_disabled_student_ids=proc_disabled_sids,
         syllabus_topics=exam.syllabus_topics or [],
         has_syllabus_document=bool(exam.syllabus_text and exam.syllabus_text.strip()),
         exam_date=exam.exam_date,
@@ -241,6 +256,10 @@ def _serialize_exam(db: Session, exam: Exam) -> ExamOut:
         detect_no_face=bool(getattr(exam, "detect_no_face", True)),
         require_microphone=bool(getattr(exam, "require_microphone", False)),
         capture_evidence=bool(getattr(exam, "capture_evidence", False)),
+        proctor_browser_visibility=bool(getattr(exam, "proctor_browser_visibility", True)),
+        proctor_copy_paste_restrict=bool(getattr(exam, "proctor_copy_paste_restrict", True)),
+        proctor_camera_disconnect_alert=bool(getattr(exam, "proctor_camera_disconnect_alert", True)),
+        proctor_auto_submit_timer=bool(getattr(exam, "proctor_auto_submit_timer", True)),
         evidence_retention_days=int(getattr(exam, "evidence_retention_days", 30) or 30),
         allow_question_pool_reuse=exam.allow_question_pool_reuse,
         max_tokens_budget=exam.max_tokens_budget,
@@ -274,9 +293,21 @@ def _sync_exam_assignments(
     batch_id: str | None,
     batch_ids: List[str] | None,
     explicit_student_ids: List[str],
+    *,
+    excluded_student_ids: List[str] | None = None,
+    proctoring_student_ids: List[str] | None = None,
+    assign_all: bool = False,
+    default_camera_proctoring: bool | None = None,
 ) -> int:
-    """Strictly assign ONLY selected students/batches (0 batches + 0 students => 0 assigned)."""
+    """Strictly assign ONLY selected students/batches while preserving per-student camera proctoring toggles."""
+    existing_rows = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+    existing_cam_map = {a.student_id: bool(getattr(a, "camera_proctoring_enabled", True)) for a in existing_rows}
+
     target_ids = set(explicit_student_ids or [])
+    if assign_all:
+        for (sid,) in db.query(Student.id).filter(Student.is_active.is_(True)).all():
+            target_ids.add(sid)
+
     all_batch_ids = set(batch_ids or [])
     if batch_id:
         all_batch_ids.add(batch_id)
@@ -286,12 +317,27 @@ def _sync_exam_assignments(
         for link in links:
             target_ids.add(link.student_id)
 
+    excluded = set(excluded_student_ids or [])
+    target_ids -= excluded
+
+    exam_cam_default = (
+        bool(default_camera_proctoring)
+        if default_camera_proctoring is not None
+        else bool(getattr(exam, "require_camera_proctoring", True))
+    )
+    proc_set = set(proctoring_student_ids) if proctoring_student_ids is not None else None
+
     db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).delete()
     count = 0
     for sid in target_ids:
         student = db.query(Student).filter(Student.id == sid, Student.is_active.is_(True)).first()
         if student:
-            db.add(ExamAssignment(exam_id=exam.id, student_id=sid))
+            cam_enabled = (
+                (sid in proc_set)
+                if proc_set is not None
+                else existing_cam_map.get(sid, exam_cam_default)
+            )
+            db.add(ExamAssignment(exam_id=exam.id, student_id=sid, camera_proctoring_enabled=cam_enabled))
             count += 1
     return count
 
@@ -373,6 +419,7 @@ def list_exams(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db)
     query = db.query(Exam)
     if not include_archived:
         query = query.filter(Exam.is_archived.is_(False), Exam.status != "archived")
@@ -473,6 +520,7 @@ def create_exam(
         title=payload.title.strip(),
         description=payload.description,
         course_name=payload.course_name.strip(),
+        coding_language=(payload.coding_language or "python").strip().lower()[:40],
         batch_id=primary_batch_id,
         batch_ids=merged_batch_ids,
         syllabus_topics=cleaned_topics,
@@ -512,6 +560,10 @@ def create_exam(
         detect_no_face=payload.detect_no_face,
         require_microphone=payload.require_microphone,
         capture_evidence=payload.capture_evidence,
+        proctor_browser_visibility=payload.proctor_browser_visibility,
+        proctor_copy_paste_restrict=payload.proctor_copy_paste_restrict,
+        proctor_camera_disconnect_alert=payload.proctor_camera_disconnect_alert,
+        proctor_auto_submit_timer=payload.proctor_auto_submit_timer,
         evidence_retention_days=payload.evidence_retention_days,
         allow_question_pool_reuse=payload.allow_question_pool_reuse,
         max_tokens_budget=payload.max_tokens_budget if payload.max_tokens_budget is not None else 200000,
@@ -529,7 +581,15 @@ def create_exam(
     )
     db.add(exam)
     db.flush()
-    assigned_cnt = _sync_exam_assignments(db, exam, primary_batch_id, merged_batch_ids, payload.student_ids)
+    assigned_cnt = _sync_exam_assignments(
+        db,
+        exam,
+        primary_batch_id,
+        merged_batch_ids,
+        payload.student_ids,
+        excluded_student_ids=payload.excluded_student_ids,
+        proctoring_student_ids=payload.proctoring_student_ids,
+    )
     db.add(SecurityAuditLog(
         actor_role="admin",
         actor_id=admin.id,
@@ -562,6 +622,7 @@ def get_exam(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db, exam_id=exam_id)
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
     if not exam:
         raise HTTPException(status_code=404, detail="Exam not found.")
@@ -590,10 +651,14 @@ def update_exam(
             )
 
     student_ids = data.pop("student_ids", None)
+    excluded_student_ids = data.pop("excluded_student_ids", None)
+    proctoring_student_ids = data.pop("proctoring_student_ids", None)
     batch_ids_in = data.pop("batch_ids", None)
     for field, val in data.items():
         if field == "syllabus_topics" and val is not None:
             val = [t.strip() for t in val if t and t.strip()]
+        elif field == "coding_language" and val is not None:
+            val = str(val).strip().lower()[:40]
         setattr(exam, field, val)
     if batch_ids_in is not None:
         exam.batch_ids = batch_ids_in
@@ -631,13 +696,15 @@ def update_exam(
     ):
         exam.papers_ready = False
 
-    if student_ids is not None or "batch_id" in data or batch_ids_in is not None:
+    if student_ids is not None or excluded_student_ids is not None or proctoring_student_ids is not None or "batch_id" in data or batch_ids_in is not None:
         assigned_cnt = _sync_exam_assignments(
             db,
             exam,
             exam.batch_id,
             exam.batch_ids or [],
             student_ids if student_ids is not None else [a.student_id for a in db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()],
+            excluded_student_ids=excluded_student_ids,
+            proctoring_student_ids=proctoring_student_ids,
         )
         db.add(SecurityAuditLog(
             actor_role="admin",
@@ -1402,7 +1469,7 @@ def get_exam_question_bank(
     rows = (
         db.query(QuestionBank)
         .filter(QuestionBank.exam_id == exam.id)
-        .order_by(QuestionBank.question_type.asc(), QuestionBank.created_at.asc())
+        .order_by(QuestionBank.sort_order.asc(), QuestionBank.question_type.asc(), QuestionBank.created_at.asc())
         .all()
     )
     usage_rows = db.query(StudentExamPaperQuestion.question_id).filter(StudentExamPaperQuestion.exam_id == exam.id).all()
@@ -1414,6 +1481,7 @@ def get_exam_question_bank(
         {
             "id": q.id,
             "question_bank_version": getattr(q, "question_bank_version", 1),
+            "sort_order": int(getattr(q, "sort_order", 0) or 0),
             "topic": q.topic,
             "difficulty": q.difficulty,
             "question_type": q.question_type,
@@ -1431,11 +1499,151 @@ def get_exam_question_bank(
             "public_test_cases": q.public_test_cases,
             "hidden_test_cases": q.hidden_test_cases,
             "validation_status": getattr(q, "validation_status", "valid"),
+            "validation_summary": getattr(q, "validation_summary", {}) or {},
             "paper_usage_count": usage_counts.get(q.id, 0),
             "created_at": q.created_at,
         }
         for q in rows
     ]
+
+
+@router.put("/exams/{exam_id}/questions/{question_id}")
+def update_exam_bank_question(
+    exam_id: str,
+    question_id: str,
+    payload: ExamBankQuestionUpdate,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin edit + curriculum/sandbox re-validation of an exam bank question before live attempts."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    q = db.query(QuestionBank).filter(QuestionBank.id == question_id, QuestionBank.exam_id == exam_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found in exam bank.")
+    if db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).count() > 0:
+        raise HTTPException(status_code=400, detail="Cannot edit exam questions after student attempts have started.")
+
+    data = payload.model_dump(exclude_unset=True)
+    for k in ("public_test_cases", "hidden_test_cases"):
+        if k in data and data[k] is not None:
+            data[k] = [dict(tc) if isinstance(tc, dict) else tc.model_dump() for tc in data[k]]
+    for field, val in data.items():
+        setattr(q, field, val)
+
+    if q.question_type in ("mcq", "output_based"):
+        if not q.options or len(q.options) < 2:
+            raise HTTPException(status_code=400, detail="Objective questions require at least 2 options.")
+        if not q.correct_answer or q.correct_answer not in q.options:
+            raise HTTPException(status_code=400, detail="Correct answer must match one of the options.")
+    elif q.question_type == "coding":
+        pub = list(q.public_test_cases or [])
+        hid = list(q.hidden_test_cases or [])
+        if not pub and not hid:
+            raise HTTPException(status_code=400, detail="Coding question requires at least one test case.")
+        io_err = _validate_coding_io_format(pub, hid)
+        if io_err:
+            raise HTTPException(status_code=400, detail=io_err)
+        q.starter_code = sanitize_coding_starter_code(q.starter_code, q.reference_solution)
+
+    curr_ok, curr_err, summary = validate_question_curriculum_and_difficulty(
+        language=getattr(exam, "coding_language", "python") or "python",
+        selected_topics=list(exam.syllabus_topics or []),
+        difficulty=q.difficulty,
+        code_snippet=q.code_snippet,
+        reference_solution=q.reference_solution,
+        starter_code=q.starter_code,
+        input_format=q.input_description or "",
+        test_cases=[*(q.public_test_cases or []), *(q.hidden_test_cases or [])],
+    )
+    if not curr_ok and exam.syllabus_topics:
+        raise HTTPException(status_code=400, detail=f"Curriculum check failed: {curr_err}")
+
+    if q.question_type == "coding" and q.reference_solution and q.reference_solution.strip():
+        ok, ref_err = validate_coding_reference_solution(
+            q.reference_solution,
+            list(q.public_test_cases or []),
+            list(q.hidden_test_cases or []),
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=ref_err)
+
+    q.validation_summary = summary
+    q.question_fingerprint = compute_question_fingerprint(q.question_text, q.code_snippet)
+    q.validation_status = "valid"
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_question_updated",
+        exam_id=exam.id,
+        target_type="question",
+        target_id=q.id,
+    ))
+    db.commit()
+    db.refresh(q)
+    return {
+        "updated": True,
+        "id": q.id,
+        "question_text": q.question_text,
+        "validation_summary": q.validation_summary,
+    }
+
+
+@router.delete("/exams/{exam_id}/questions/{question_id}")
+def delete_exam_bank_question(
+    exam_id: str,
+    question_id: str,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Remove a question from an unstarted exam's shared question bank."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    q = db.query(QuestionBank).filter(QuestionBank.id == question_id, QuestionBank.exam_id == exam_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    if db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).count() > 0:
+        raise HTTPException(status_code=400, detail="Cannot delete exam questions after student attempts have started.")
+    db.query(StudentExamPaperQuestion).filter(StudentExamPaperQuestion.question_id == q.id).delete()
+    db.query(ExamQuestionAllocation).filter(ExamQuestionAllocation.question_id == q.id).delete()
+    db.delete(q)
+    exam.papers_ready = False
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="exam_question_deleted",
+        exam_id=exam.id,
+        target_type="question",
+        target_id=question_id,
+    ))
+    db.commit()
+    return {"deleted": True, "id": question_id}
+
+
+@router.post("/exams/{exam_id}/question-bank/reorder")
+def reorder_exam_bank_questions(
+    exam_id: str,
+    payload: ExamBankReorderRequest,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Persist display sort_order across QuestionBank items for exam preview & ordering."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    q_map = {
+        q.id: q
+        for q in db.query(QuestionBank).filter(QuestionBank.exam_id == exam.id).all()
+    }
+    for idx, qid in enumerate(payload.question_ids, start=1):
+        if qid in q_map:
+            q_map[qid].sort_order = idx
+    db.commit()
+    return {"reordered": True, "count": len(payload.question_ids)}
 
 
 @router.post("/exams/{exam_id}/questions/{question_id}/regenerate")
@@ -1715,6 +1923,7 @@ def preview_exam_allocations(
             "student_name": student.full_name,
             "student_code": student.student_code,
             "email": student.email,
+            "camera_proctoring_enabled": bool(getattr(a, "camera_proctoring_enabled", True)),
             "access_code_issued": bool(code_rec),
             "access_code_used": bool(code_rec and code_rec.is_used),
             "access_code_active": bool(code_rec and code_rec.is_active),
@@ -1734,11 +1943,20 @@ def preview_exam_allocations(
             "ai_tokens_used": ai_log.total_tokens if ai_log else 0,
         })
 
+    total_active_students = db.query(Student).filter(Student.is_active.is_(True)).count()
+    cam_enabled_cnt = sum(1 for r in rows if r["camera_proctoring_enabled"])
     return {
         "exam_id": exam.id,
         "mode": "on_demand",
         "total_assigned": len(rows),
         "allocated_students": sum(1 for r in rows if r["questions_generated"] > 0),
+        "summary": {
+            "total_active_students": total_active_students,
+            "assigned_count": len(rows),
+            "excluded_count": max(0, total_active_students - len(rows)),
+            "camera_enabled_count": cam_enabled_cnt,
+            "camera_disabled_count": len(rows) - cam_enabled_cnt,
+        },
         "allocations": rows,
     }
 
@@ -1750,6 +1968,103 @@ def get_exam_assignments(
     db: Session = Depends(get_db),
 ):
     return preview_exam_allocations(exam_id=exam_id, _admin=_admin, db=db)
+
+
+@router.put("/exams/{exam_id}/assignments")
+def update_exam_assignments(
+    exam_id: str,
+    payload: ExamAssignmentsPutRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign exam to all active students, batches, or individuals, with exclusions and per-student proctoring flags."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    exam.batch_ids = list(dict.fromkeys(payload.batch_ids or []))
+    exam.batch_id = exam.batch_ids[0] if exam.batch_ids else None
+    assigned_cnt = _sync_exam_assignments(
+        db,
+        exam,
+        exam.batch_id,
+        exam.batch_ids,
+        payload.student_ids,
+        excluded_student_ids=payload.excluded_student_ids,
+        proctoring_student_ids=payload.proctoring_enabled_student_ids,
+        assign_all=payload.assign_all,
+        default_camera_proctoring=payload.default_camera_proctoring,
+    )
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="students_assigned",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"assigned_count": assigned_cnt, "assign_all": payload.assign_all},
+    ))
+    db.commit()
+    return preview_exam_allocations(exam_id=exam_id, _admin=admin, db=db)
+
+
+@router.put("/exams/{exam_id}/proctoring-students")
+def update_exam_proctoring_students(
+    exam_id: str,
+    payload: ExamProctoringStudentsPutRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Toggle camera proctoring per individual assigned student (supports mixed Proctored & Non-Proctored students)."""
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam.id).all()
+    if not assignments:
+        raise HTTPException(status_code=400, detail="Assign at least one student before configuring per-student proctoring.")
+
+    updated_cnt = 0
+    for a in assignments:
+        if payload.select_all is not None:
+            new_val = bool(payload.select_all)
+        elif a.student_id in payload.student_settings:
+            new_val = bool(payload.student_settings[a.student_id])
+        else:
+            continue
+        if bool(getattr(a, "camera_proctoring_enabled", True)) != new_val:
+            a.camera_proctoring_enabled = new_val
+            updated_cnt += 1
+        elif payload.select_all is not None or a.student_id in payload.student_settings:
+            a.camera_proctoring_enabled = new_val
+
+        # Also update any active in-progress attempt so runtime monitoring immediately reflects admin toggle
+        active_att = (
+            db.query(ExamAttempt)
+            .filter(ExamAttempt.exam_id == exam.id, ExamAttempt.student_id == a.student_id, ExamAttempt.status == "in_progress")
+            .first()
+        )
+        if active_att:
+            effective = bool(getattr(exam, "require_camera_proctoring", True)) and new_val
+            active_att.camera_proctoring_required = effective
+            if not effective:
+                active_att.camera_status = "not_applicable"
+                active_att.face_status = "not_applicable"
+                active_att.lighting_status = "not_applicable"
+
+    db.add(SecurityAuditLog(
+        actor_role="admin",
+        actor_id=admin.id,
+        actor_identifier=admin.email,
+        event_type="proctoring_students_updated",
+        exam_id=exam.id,
+        target_type="exam",
+        target_id=exam.id,
+        details={"updated_count": updated_cnt, "select_all": payload.select_all},
+    ))
+    db.commit()
+    return preview_exam_allocations(exam_id=exam_id, _admin=admin, db=db)
 
 
 # --- Excel-Based Access Code Generation, View, Export & Instructions ---
@@ -2145,42 +2460,197 @@ def get_exam_monitoring(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
+    sync_expired_exams(db, exam_id=exam_id)
     exam = db.query(Exam).filter(Exam.id == exam_id).first()
-    warning_threshold = exam.warning_threshold if exam else 5
-    attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).all()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found.")
+    warning_threshold = exam.warning_threshold
+    assignments = db.query(ExamAssignment).filter(ExamAssignment.exam_id == exam_id).all()
+    assignment_map = {a.student_id: a for a in assignments}
+    attempts = db.query(ExamAttempt).filter(ExamAttempt.exam_id == exam_id).order_by(ExamAttempt.attempt_number.desc()).all()
+    latest_attempt_by_student: Dict[str, ExamAttempt] = {}
+    for att in attempts:
+        if att.student_id not in latest_attempt_by_student:
+            latest_attempt_by_student[att.student_id] = att
+
+    exam_cam_on = bool(getattr(exam, "require_camera_proctoring", True))
+
+    def _compute_dashboard_status(att: Optional[ExamAttempt], cam_req: bool) -> str:
+        if att:
+            is_alert = bool(att.flagged_for_review or att.warning_count >= warning_threshold)
+            if is_alert:
+                return "alert_for_review"
+            if att.status in ("submitted", "auto_submitted", "evaluated", "completed"):
+                return "completed"
+            if not cam_req:
+                return "non_proctored"
+            if att.camera_status in ("denied", "stopped", "unknown", "pending"):
+                return "pending_permission"
+            return "active"
+        return "proctored" if cam_req else "non_proctored"
+
     rows = []
     for att in attempts:
         student = db.query(Student).filter(Student.id == att.student_id).first()
+        assign = assignment_map.get(att.student_id)
+        cam_req = exam_cam_on and bool(getattr(assign, "camera_proctoring_enabled", True)) and bool(
+            getattr(att, "camera_proctoring_required", True)
+        )
         events = (
             db.query(ExamMonitoringEvent)
             .filter(ExamMonitoringEvent.attempt_id == att.id)
             .order_by(ExamMonitoringEvent.occurred_at.desc())
             .all()
         )
+        flagged = bool(att.flagged_for_review or att.warning_count >= warning_threshold)
         rows.append({
             "attempt_id": att.id,
             "student_id": att.student_id,
             "student_name": student.full_name if student else "Unknown",
             "student_code": student.student_code if student else "",
             "status": att.status,
-            "camera_consent_given": att.camera_consent_given,
-            "camera_status": att.camera_status,
-            "face_status": att.face_status,
-            "lighting_status": att.lighting_status,
+            "camera_proctoring_enabled": cam_req,
+            "proctoring_mode": "proctored" if cam_req else "non_proctored",
+            "dashboard_status": _compute_dashboard_status(att, cam_req),
+            "camera_consent_given": att.camera_consent_given if cam_req else False,
+            "camera_status": att.camera_status if cam_req else "not_applicable",
+            "face_status": att.face_status if cam_req else "not_applicable",
+            "lighting_status": att.lighting_status if cam_req else "not_applicable",
             "fullscreen_active": att.fullscreen_active,
             "last_activity_at": att.last_activity_at,
             "warning_count": att.warning_count,
             "warning_threshold": warning_threshold,
-            "flagged": bool(att.flagged_for_review or att.warning_count >= warning_threshold),
+            "tab_switch_count": int(getattr(att, "tab_switch_count", 0) or 0),
+            "flagged": flagged,
             "started_at": att.started_at,
             "expires_at": att.expires_at,
             "submitted_at": att.submitted_at,
             "events": [
-                {"event_type": ev.event_type, "details": ev.details, "occurred_at": ev.occurred_at}
+                {
+                    "id": ev.id,
+                    "event_type": ev.event_type,
+                    "details": ev.details,
+                    "confidence_score": float(getattr(ev, "confidence_score", 1.0) or 1.0),
+                    "review_status": getattr(ev, "review_status", "pending") or "pending",
+                    "review_notes": getattr(ev, "review_notes", None),
+                    "reviewed_at": getattr(ev, "reviewed_at", None),
+                    "occurred_at": ev.occurred_at,
+                }
                 for ev in events[:50]
             ],
         })
-    return {"exam_id": exam_id, "warning_threshold": warning_threshold, "attempts": rows}
+
+    student_summaries = []
+    assigned_student_ids = list(dict.fromkeys([*(assignment_map.keys()), *(latest_attempt_by_student.keys())]))
+    students_map = {
+        s.id: s
+        for s in db.query(Student).filter(Student.id.in_(assigned_student_ids)).all()
+    } if assigned_student_ids else {}
+
+    counts = {
+        "total_assigned": len(assigned_student_ids),
+        "proctored_count": 0,
+        "non_proctored_count": 0,
+        "pending_permission_count": 0,
+        "active_count": 0,
+        "completed_count": 0,
+        "alert_count": 0,
+    }
+    for sid in assigned_student_ids:
+        st = students_map.get(sid)
+        assign = assignment_map.get(sid)
+        att = latest_attempt_by_student.get(sid)
+        cam_req = exam_cam_on and bool(getattr(assign, "camera_proctoring_enabled", True))
+        if att is not None:
+            cam_req = cam_req and bool(getattr(att, "camera_proctoring_required", True))
+        dstat = _compute_dashboard_status(att, cam_req)
+        if cam_req:
+            counts["proctored_count"] += 1
+        else:
+            counts["non_proctored_count"] += 1
+        if dstat == "pending_permission":
+            counts["pending_permission_count"] += 1
+        elif dstat == "active":
+            counts["active_count"] += 1
+        elif dstat == "completed":
+            counts["completed_count"] += 1
+        elif dstat == "alert_for_review":
+            counts["alert_count"] += 1
+
+        student_summaries.append({
+            "student_id": sid,
+            "student_name": st.full_name if st else "Unknown",
+            "student_code": st.student_code if st else "",
+            "attempt_id": att.id if att else None,
+            "attempt_status": att.status if att else "not_started",
+            "camera_proctoring_enabled": cam_req,
+            "proctoring_mode": "proctored" if cam_req else "non_proctored",
+            "dashboard_status": dstat,
+            "camera_status": (att.camera_status if att else ("pending" if cam_req else "not_applicable")) if cam_req else "not_applicable",
+            "face_status": (att.face_status if att else ("pending" if cam_req else "not_applicable")) if cam_req else "not_applicable",
+            "warning_count": att.warning_count if att else 0,
+            "tab_switch_count": int(getattr(att, "tab_switch_count", 0) or 0) if att else 0,
+            "flagged": dstat == "alert_for_review",
+            "last_activity_at": att.last_activity_at if att else None,
+        })
+
+    return {
+        "exam_id": exam_id,
+        "warning_threshold": warning_threshold,
+        "summary": counts,
+        "students": student_summaries,
+        "attempts": rows,
+    }
+
+
+@router.post("/exams/{exam_id}/monitoring/events/{event_id}/review")
+def review_monitoring_event(
+    exam_id: str,
+    event_id: str,
+    payload: MonitoringEventReviewRequest,
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin confirm/dismiss review workflow for automated proctoring alerts."""
+    ev = (
+        db.query(ExamMonitoringEvent)
+        .filter(ExamMonitoringEvent.id == event_id, ExamMonitoringEvent.exam_id == exam_id)
+        .first()
+    )
+    if not ev:
+        raise HTTPException(status_code=404, detail="Monitoring event not found.")
+    ev.review_status = payload.review_status
+    ev.review_notes = payload.review_notes
+    ev.reviewed_by = admin.id
+    ev.reviewed_at = datetime.now(timezone.utc)
+
+    # If dismissed, check if any other pending/confirmed alerts remain on this attempt
+    if payload.review_status == "dismissed" and ev.attempt_id:
+        att = db.query(ExamAttempt).filter(ExamAttempt.id == ev.attempt_id).first()
+        if att:
+            remaining_confirmed_or_pending = (
+                db.query(ExamMonitoringEvent)
+                .filter(
+                    ExamMonitoringEvent.attempt_id == att.id,
+                    ExamMonitoringEvent.id != ev.id,
+                    ExamMonitoringEvent.review_status.in_(["pending", "confirmed"]),
+                    ExamMonitoringEvent.event_type.in_(
+                        ["multiple_faces", "prolonged_face_absence", "tab_switch", "camera_stopped", "fullscreen_exit"]
+                    ),
+                )
+                .count()
+            )
+            if remaining_confirmed_or_pending == 0 and att.warning_count < 3:
+                att.flagged_for_review = False
+
+    db.commit()
+    return {
+        "reviewed": True,
+        "event_id": ev.id,
+        "review_status": ev.review_status,
+        "review_notes": ev.review_notes,
+        "reviewed_at": ev.reviewed_at,
+    }
 
 
 @router.get("/exams/{exam_id}/audit-export")

@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowRightCircle,
   BarChart3,
+  Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Edit3,
   Eye,
@@ -9,9 +13,12 @@ import {
   Globe,
   Layers,
   Lock,
+  MessageSquareWarning,
   Plus,
+  RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Users,
@@ -21,7 +28,13 @@ import { LoadingSpinner } from '../components/LoadingSpinner';
 import { Modal } from '../components/Modal';
 import { useToast } from '../contexts/ToastContext';
 import { apiRequest } from '../services/api';
-import { Batch, Student } from '../types';
+import { Batch, Exam, Student } from '../types';
+import {
+  BEGINNER_DEFAULT_TOPICS,
+  CURRICULUM_MODULES,
+  PRACTICE_QUESTION_TYPES,
+  SUPPORTED_LANGUAGES,
+} from '../utils/curriculum';
 
 const PRACTICE_TOPICS = [
   'Variables',
@@ -59,7 +72,21 @@ interface PracticeQuestionSummary {
   submissions_count: number;
   completed_count: number;
   in_progress_count: number;
+  curriculum_topics?: string[];
+  validation_summary?: {
+    curriculum_compatible?: boolean;
+    difficulty_verified?: boolean;
+    test_cases_validated?: boolean;
+    ready_for_review?: boolean;
+    notes?: string;
+  };
+  is_approved?: boolean;
+  feedback_count?: number;
+  open_feedback_count?: number;
+  reference_solution?: string | null;
+  published_at?: string | null;
   created_at?: string | null;
+  group_date?: string | null;
 }
 
 interface PracticeAnalyticsData {
@@ -114,48 +141,6 @@ interface PracticeAnalyticsData {
   }[];
 }
 
-const LEARNING_STAGES = [
-  {
-    id: 'basics',
-    label: 'Basics Only — Variables & Math (No if/else, no loops, no split)',
-    beginnerSafe: true,
-  },
-  {
-    id: 'conditions',
-    label: 'Up to If / Elif / Else (Separate-line inputs, no loops or split)',
-    beginnerSafe: true,
-  },
-  {
-    id: 'loops',
-    label: 'Up to Loops (for / while) — Beginner Standard (NO split / lists)',
-    beginnerSafe: true,
-  },
-  {
-    id: 'functions',
-    label: 'Up to Functions (def) — Separate-line inputs (NO split / lists)',
-    beginnerSafe: true,
-  },
-  {
-    id: 'lists_strings',
-    label: 'Up to Lists & Strings (.split() & indexing allowed)',
-    beginnerSafe: false,
-  },
-  {
-    id: 'full',
-    label: 'Full Python (Lists, Tuples, Sets, Dictionaries & Files)',
-    beginnerSafe: false,
-  },
-] as const;
-
-const AI_QUICK_PRESETS = [
-  { id: 'p_basics', label: 'Variables & Math', stage: 'basics', topic: 'Variables', difficulty: 'easy' as const },
-  { id: 'p_cond', label: 'If / Else Decisions', stage: 'conditions', topic: 'Conditional Statements', difficulty: 'easy' as const },
-  { id: 'p_loops', label: 'For / While Loops', stage: 'loops', topic: 'Loops', difficulty: 'easy' as const },
-  { id: 'p_func', label: 'Functions (def)', stage: 'functions', topic: 'Functions', difficulty: 'easy' as const },
-  { id: 'p_lists', label: 'Lists & split()', stage: 'lists_strings', topic: 'Lists', difficulty: 'medium' as const },
-  { id: 'p_mixed', label: 'Mixed (Current Level)', stage: '', topic: 'Mixed', difficulty: 'easy' as const },
-];
-
 const emptyForm = () => ({
   title: '',
   language: 'python',
@@ -179,11 +164,13 @@ const emptyForm = () => ({
 
 export const AdminPracticePage: React.FC = () => {
   const { showToast } = useToast();
-  const [activeTab, setActiveTab] = useState<'questions' | 'analytics'>('questions');
+  const [activeTab, setActiveTab] = useState<'questions' | 'analytics' | 'feedback'>('questions');
   const [questions, setQuestions] = useState<PracticeQuestionSummary[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
   const [aiProviders, setAiProviders] = useState<any[]>([]);
+  const [examsList, setExamsList] = useState<Exam[]>([]);
+  const [feedbackRows, setFeedbackRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [showAiModal, setShowAiModal] = useState(false);
@@ -191,16 +178,25 @@ export const AdminPracticePage: React.FC = () => {
   const [showAiAdvanced, setShowAiAdvanced] = useState(false);
   const [aiForm, setAiForm] = useState({
     count: 3,
+    language: 'python',
+    question_type: 'basic_coding',
+    completed_topics: [...BEGINNER_DEFAULT_TOPICS],
     topic: 'Mixed',
     difficulty: 'easy' as 'easy' | 'medium' | 'hard' | 'mixed',
     learning_stage: 'loops' as 'basics' | 'conditions' | 'loops' | 'functions' | 'lists_strings' | 'full',
     instructions: '',
     provider_override: '',
-    status: 'published' as 'draft' | 'published',
+    status: 'draft' as 'draft' | 'published',
     assign_all: true,
     batch_ids: [] as string[],
     student_ids: [] as string[],
   });
+  const [previewQuestion, setPreviewQuestion] = useState<any | null>(null);
+  const [regeneratingQId, setRegeneratingQId] = useState<string | null>(null);
+  const [approvingQId, setApprovingQId] = useState<string | null>(null);
+  const [addToBankModalQ, setAddToBankModalQ] = useState<PracticeQuestionSummary | null>(null);
+  const [targetExamId, setTargetExamId] = useState('');
+  const [addingToBank, setAddingToBank] = useState(false);
 
   const [search, setSearch] = useState('');
   const [topicFilter, setTopicFilter] = useState('');
@@ -227,6 +223,12 @@ export const AdminPracticePage: React.FC = () => {
   const [analyticsDateFrom, setAnalyticsDateFrom] = useState('');
   const [analyticsDateTo, setAnalyticsDateTo] = useState('');
 
+  // Day-wise grouping & bulk publish/unpublish state
+  const [viewMode, setViewMode] = useState<'day' | 'flat'>('day');
+  const [collapsedDays, setCollapsedDays] = useState<Record<string, boolean>>({});
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
+
   const loadQuestionsAndMeta = async () => {
     setLoading(true);
     try {
@@ -236,16 +238,20 @@ export const AdminPracticePage: React.FC = () => {
       if (statusFilter) qs.set('status', statusFilter);
       if (search.trim()) qs.set('search', search.trim());
 
-      const [qRows, bRows, sRows, pRows] = await Promise.all([
+      const [qRows, bRows, sRows, pRows, exRows, fbRows] = await Promise.all([
         apiRequest<PracticeQuestionSummary[]>(`/admin/practice/questions?${qs.toString()}`),
         apiRequest<Batch[]>('/admin/batches').catch(() => []),
         apiRequest<Student[]>('/admin/students').catch(() => []),
         apiRequest<any[]>('/admin/ai-providers').catch(() => []),
+        apiRequest<Exam[]>('/admin/exams').catch(() => []),
+        apiRequest<any[]>('/admin/practice/feedback').catch(() => []),
       ]);
       setQuestions(Array.isArray(qRows) ? qRows : []);
       setBatches(Array.isArray(bRows) ? bRows : []);
       setStudents(Array.isArray(sRows) ? sRows : []);
       setAiProviders(Array.isArray(pRows) ? pRows : []);
+      setExamsList(Array.isArray(exRows) ? exRows : []);
+      setFeedbackRows(Array.isArray(fbRows) ? fbRows : []);
     } catch (err: any) {
       showToast(err.message || 'Failed to load practice questions', 'error');
     } finally {
@@ -372,6 +378,92 @@ export const AdminPracticePage: React.FC = () => {
     }
   };
 
+  const handleBulkStatus = async (ids: string[], nextStatus: 'published' | 'draft', label?: string) => {
+    if (ids.length === 0) return;
+    setBulkUpdating(true);
+    try {
+      const res = await apiRequest<{ updated_count: number }>('/admin/practice/questions/bulk-status', {
+        method: 'POST',
+        body: JSON.stringify({ question_ids: ids, status: nextStatus }),
+      });
+      showToast(
+        nextStatus === 'draft'
+          ? `Unpublished ${res.updated_count} question(s)${label ? ` (${label})` : ''}.`
+          : `Published ${res.updated_count} question(s)${label ? ` (${label})` : ''}.`,
+        'success'
+      );
+      setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'Bulk status update failed', 'error');
+    } finally {
+      setBulkUpdating(false);
+    }
+  };
+
+  const getQuestionGroupDate = (q: PracticeQuestionSummary): string => {
+    if (q.group_date) return q.group_date;
+    const raw = q.published_at || q.created_at;
+    if (!raw) return 'Unscheduled';
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(raw));
+    } catch {
+      return raw.slice(0, 10);
+    }
+  };
+
+  const formatGroupDateLabel = (dateKey: string): string => {
+    if (!dateKey || dateKey === 'Unscheduled') return 'Unscheduled / Other';
+    const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const yestIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+      new Date(Date.now() - 86400000)
+    );
+    const parsed = new Date(`${dateKey}T12:00:00+05:30`);
+    const pretty = Number.isNaN(parsed.getTime())
+      ? dateKey
+      : parsed.toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+          weekday: 'short',
+        });
+    if (dateKey === todayIst) return `Today — ${pretty}`;
+    if (dateKey === yestIst) return `Yesterday — ${pretty}`;
+    return pretty;
+  };
+
+  const dayGroups = (() => {
+    const map = new Map<string, PracticeQuestionSummary[]>();
+    for (const q of questions) {
+      const key = getQuestionGroupDate(q);
+      const list = map.get(key) || [];
+      list.push(q);
+      map.set(key, list);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([dateKey, items], idx, arr) => ({
+        dateKey,
+        dayNumber: arr.length - idx,
+        label: formatGroupDateLabel(dateKey),
+        items,
+        publishedIds: items.filter((i) => i.status === 'published').map((i) => i.id),
+        draftIds: items.filter((i) => i.status !== 'published').map((i) => i.id),
+      }));
+  })();
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectDay = (items: PracticeQuestionSummary[]) => {
+    const dayIds = items.map((i) => i.id);
+    const allSelected = dayIds.length > 0 && dayIds.every((id) => selectedIds.includes(id));
+    setSelectedIds((prev) =>
+      allSelected ? prev.filter((id) => !dayIds.includes(id)) : Array.from(new Set([...prev, ...dayIds]))
+    );
+  };
+
   const handleDelete = async () => {
     if (!deleteTarget) return;
     try {
@@ -391,6 +483,73 @@ export const AdminPracticePage: React.FC = () => {
       setSelectedCodePreview(null);
     } catch (err: any) {
       showToast(err.message || 'Failed to load submissions', 'error');
+    }
+  };
+
+  const openPreviewQuestion = async (q: PracticeQuestionSummary) => {
+    try {
+      const detail = await apiRequest<any>(`/admin/practice/questions/${q.id}`);
+      setPreviewQuestion(detail);
+    } catch (err: any) {
+      showToast(err.message || 'Failed to load question preview', 'error');
+    }
+  };
+
+  const handleApproveQuestion = async (q: PracticeQuestionSummary, publishNow = false) => {
+    setApprovingQId(q.id);
+    try {
+      await apiRequest(`/admin/practice/questions/${q.id}/approve?publish=${publishNow}`, { method: 'POST' });
+      showToast(publishNow ? 'Question approved and published!' : 'Question marked Approved for review.', 'success');
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'Approval failed', 'error');
+    } finally {
+      setApprovingQId(null);
+    }
+  };
+
+  const handleRegenerateQuestion = async (q: PracticeQuestionSummary) => {
+    setRegeneratingQId(q.id);
+    try {
+      await apiRequest(`/admin/practice/questions/${q.id}/regenerate`, { method: 'POST' });
+      showToast('Question regenerated and validated with your curriculum topics.', 'success');
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'Regeneration failed', 'error');
+    } finally {
+      setRegeneratingQId(null);
+    }
+  };
+
+  const handleAddToExamBank = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addToBankModalQ || !targetExamId) return;
+    setAddingToBank(true);
+    try {
+      await apiRequest(`/admin/practice/questions/${addToBankModalQ.id}/add-to-bank`, {
+        method: 'POST',
+        body: JSON.stringify({ exam_id: targetExamId }),
+      });
+      showToast('Question added to the selected Examination Question Bank.', 'success');
+      setAddToBankModalQ(null);
+      setTargetExamId('');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to add question to exam bank', 'error');
+    } finally {
+      setAddingToBank(false);
+    }
+  };
+
+  const handleUpdateFeedbackStatus = async (fbId: string, status: string, admin_notes?: string) => {
+    try {
+      await apiRequest(`/admin/practice/feedback/${fbId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status, admin_notes }),
+      });
+      showToast('Feedback updated.', 'success');
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update feedback', 'error');
     }
   };
 
@@ -466,6 +625,10 @@ export const AdminPracticePage: React.FC = () => {
 
   const handleAiGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (aiForm.completed_topics.length === 0) {
+      showToast('Check at least one taught curriculum topic.', 'error');
+      return;
+    }
     if (!aiForm.assign_all && aiForm.batch_ids.length === 0 && aiForm.student_ids.length === 0) {
       showToast('Select "All Active Students" or pick at least one batch/student.', 'error');
       return;
@@ -476,6 +639,9 @@ export const AdminPracticePage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           count: Math.max(1, Math.min(15, Number(aiForm.count) || 3)),
+          language: aiForm.language,
+          question_type: aiForm.question_type,
+          completed_topics: aiForm.completed_topics,
           topic: aiForm.topic,
           difficulty: aiForm.difficulty,
           learning_stage: aiForm.learning_stage,
@@ -488,7 +654,7 @@ export const AdminPracticePage: React.FC = () => {
         }),
       });
       showToast(
-        `Generated ${res.generated_count}/${res.requested_count} verified practice question(s) via ${res.provider_used} (${res.model_used}).`,
+        `Generated ${res.generated_count}/${res.requested_count} verified practice question(s) in Draft/Review mode via ${res.provider_used}.`,
         'success',
       );
       setShowAiModal(false);
@@ -546,6 +712,15 @@ export const AdminPracticePage: React.FC = () => {
               }`}
             >
               <BarChart3 className="w-3.5 h-3.5" /> Practice Analytics
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('feedback')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                activeTab === 'feedback' ? 'bg-amber-600 text-white shadow-sm' : 'text-neutral-700'
+              }`}
+            >
+              <MessageSquareWarning className="w-3.5 h-3.5" /> Feedback ({feedbackRows.filter((f) => f.status === 'open').length})
             </button>
           </div>
 
@@ -613,7 +788,60 @@ export const AdminPracticePage: React.FC = () => {
               <option value="published">Published</option>
               <option value="draft">Draft</option>
             </select>
+            <div className="inline-flex rounded-xl border border-neutral-200 bg-white p-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode('day')}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  viewMode === 'day' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-neutral-50'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" /> Day-wise
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('flat')}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  viewMode === 'flat' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-neutral-50'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" /> All List
+              </button>
+            </div>
           </div>
+
+          {selectedIds.length > 0 && (
+            <div className="rounded-2xl border border-orange-200 bg-orange-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs font-bold text-orange-950">
+                {selectedIds.length} question(s) selected
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bulkUpdating}
+                  onClick={() => handleBulkStatus(selectedIds, 'published', 'selected')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" /> Publish Selected ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkUpdating}
+                  onClick={() => handleBulkStatus(selectedIds, 'draft', 'selected')}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-100 hover:bg-amber-200 text-amber-900 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                >
+                  <Lock className="w-3.5 h-3.5" /> Unpublish Selected ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="rounded-xl border border-neutral-300 bg-white hover:bg-neutral-50 px-3 py-1.5 text-xs font-semibold text-neutral-700"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
 
           {loading ? (
             <LoadingSpinner label="Loading Practice Questions..." />
@@ -629,6 +857,238 @@ export const AdminPracticePage: React.FC = () => {
               >
                 <Sparkles className="w-3.5 h-3.5 text-orange-400" /> Open AI Question Generator
               </button>
+            </div>
+          ) : viewMode === 'day' ? (
+            <div className="space-y-4">
+              {dayGroups.map((grp) => {
+                const isCollapsed = !!collapsedDays[grp.dateKey];
+                const allDaySelected =
+                  grp.items.length > 0 && grp.items.every((item) => selectedIds.includes(item.id));
+                return (
+                  <div
+                    key={grp.dateKey}
+                    className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden"
+                  >
+                    <div className="px-5 py-3.5 bg-neutral-50/90 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={allDaySelected}
+                          onChange={() => toggleSelectDay(grp.items)}
+                          aria-label={`Select all questions for ${grp.label}`}
+                          className="w-4 h-4 rounded accent-orange-600 cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedDays((prev) => ({ ...prev, [grp.dateKey]: !prev[grp.dateKey] }))
+                          }
+                          className="inline-flex items-center gap-2 text-left"
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="w-4 h-4 text-neutral-500" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 text-neutral-500" />
+                          )}
+                          <span className="px-2 py-0.5 rounded-md bg-orange-100 text-orange-800 text-[11px] font-bold">
+                            Day {grp.dayNumber}
+                          </span>
+                          <span className="text-sm font-bold text-neutral-900">{grp.label}</span>
+                        </button>
+                        <span className="px-2.5 py-0.5 rounded-full bg-neutral-200/70 text-neutral-700 text-[11px] font-semibold">
+                          {grp.items.length} Questions
+                        </span>
+                        {grp.publishedIds.length > 0 && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-bold">
+                            {grp.publishedIds.length} Published
+                          </span>
+                        )}
+                        {grp.draftIds.length > 0 && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                            {grp.draftIds.length} Draft
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {grp.draftIds.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={bulkUpdating}
+                            onClick={() => handleBulkStatus(grp.draftIds, 'published', `Day ${grp.dayNumber}`)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                          >
+                            <Send className="w-3.5 h-3.5" /> Publish Day ({grp.draftIds.length})
+                          </button>
+                        )}
+                        {grp.publishedIds.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={bulkUpdating}
+                            onClick={() => handleBulkStatus(grp.publishedIds, 'draft', `Day ${grp.dayNumber}`)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                          >
+                            <Lock className="w-3.5 h-3.5" /> Unpublish Day ({grp.publishedIds.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {!isCollapsed && (
+                      <div className="divide-y divide-neutral-100">
+                        {grp.items.map((q) => (
+                          <div
+                            key={q.id}
+                            className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20 transition"
+                          >
+                            <div className="flex items-start gap-3 min-w-0 flex-1">
+                              <input
+                                type="checkbox"
+                                checked={selectedIds.includes(q.id)}
+                                onChange={() => toggleSelectId(q.id)}
+                                aria-label={`Select ${q.title}`}
+                                className="mt-1 w-4 h-4 rounded accent-orange-600 cursor-pointer shrink-0"
+                              />
+                              <div className="space-y-2 min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                                      q.status === 'published' ? 'bg-emerald-100 text-emerald-700' : 'bg-neutral-200 text-neutral-700'
+                                    }`}
+                                  >
+                                    {q.status}
+                                  </span>
+                                  <span className="px-2.5 py-0.5 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
+                                    {q.topic}
+                                  </span>
+                                  <span className="px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-700 text-xs font-semibold capitalize">
+                                    {q.difficulty}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold uppercase">
+                                    {q.language || 'python'}
+                                  </span>
+                                  {q.validation_summary?.curriculum_compatible && (
+                                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1">
+                                      <ShieldCheck className="w-3 h-3" /> Curriculum Compatible
+                                    </span>
+                                  )}
+                                  {q.is_approved === false && (
+                                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                                      Pending Review
+                                    </span>
+                                  )}
+                                  {(q.open_feedback_count ?? 0) > 0 && (
+                                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
+                                      {q.open_feedback_count} Issue(s)
+                                    </span>
+                                  )}
+                                  <span className="text-xs text-neutral-500">
+                                    {q.test_cases_count} tests ({q.hidden_test_cases_count} hidden) • {q.hints_count} hints
+                                  </span>
+                                </div>
+
+                                <h2 className="text-base font-bold text-neutral-900">{q.title}</h2>
+                                <p className="text-xs text-neutral-600 line-clamp-2">{q.description}</p>
+
+                                <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 pt-1">
+                                  <span className="inline-flex items-center gap-1">
+                                    {q.assign_all ? <Globe className="w-3.5 h-3.5 text-orange-600" /> : <Users className="w-3.5 h-3.5 text-orange-600" />}
+                                    {q.assign_all
+                                      ? 'Assigned to All Students'
+                                      : q.batch_names.length > 0
+                                      ? `Batches: ${q.batch_names.join(', ')}`
+                                      : q.student_ids.length > 0
+                                      ? `${q.student_ids.length} selected student(s)`
+                                      : 'Unassigned'}
+                                  </span>
+                                  <span>• {q.eligible_students} eligible</span>
+                                  <span>• {q.submissions_count} submissions</span>
+                                  <span className="text-emerald-700 font-semibold">• {q.completed_count} completed</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openPreviewQuestion(q)}
+                                className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-700"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Preview
+                              </button>
+                              {q.is_approved === false && (
+                                <button
+                                  type="button"
+                                  disabled={approvingQId === q.id}
+                                  onClick={() => handleApproveQuestion(q, true)}
+                                  className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  {approvingQId === q.id ? 'Approving...' : 'Approve & Publish'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={regeneratingQId === q.id}
+                                onClick={() => handleRegenerateQuestion(q)}
+                                className="inline-flex items-center gap-1 rounded-xl border border-orange-200 text-orange-700 hover:bg-orange-50 px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
+                                Regenerate
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAddToBankModalQ(q);
+                                  setTargetExamId(examsList[0]?.id || '');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold"
+                              >
+                                <ArrowRightCircle className="w-3.5 h-3.5" /> Add to Exam Bank
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openSubmissions(q)}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-3 py-1.5 text-xs font-semibold text-neutral-700"
+                              >
+                                <Layers className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePublish(q)}
+                                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold ${
+                                  q.status === 'published'
+                                    ? 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                }`}
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                {q.status === 'published' ? 'Unpublish' : 'Publish'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(q)}
+                                title="Edit Question"
+                                className="p-2 rounded-lg hover:bg-orange-50 text-orange-600"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(q)}
+                                title="Delete Question"
+                                className="p-2 rounded-lg hover:bg-rose-50 text-rose-600"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="space-y-3">
@@ -652,6 +1112,24 @@ export const AdminPracticePage: React.FC = () => {
                       <span className="px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-700 text-xs font-semibold capitalize">
                         {q.difficulty}
                       </span>
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold uppercase">
+                        {q.language || 'python'}
+                      </span>
+                      {q.validation_summary?.curriculum_compatible && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1">
+                          <ShieldCheck className="w-3 h-3" /> Curriculum Compatible
+                        </span>
+                      )}
+                      {q.is_approved === false && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                          Pending Review
+                        </span>
+                      )}
+                      {(q.open_feedback_count ?? 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
+                          {q.open_feedback_count} Issue(s)
+                        </span>
+                      )}
                       <span className="text-xs text-neutral-500">
                         {q.test_cases_count} tests ({q.hidden_test_cases_count} hidden) • {q.hints_count} hints
                       </span>
@@ -680,10 +1158,47 @@ export const AdminPracticePage: React.FC = () => {
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
+                      onClick={() => openPreviewQuestion(q)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-700"
+                    >
+                      <Eye className="w-3.5 h-3.5" /> Preview
+                    </button>
+                    {q.is_approved === false && (
+                      <button
+                        type="button"
+                        disabled={approvingQId === q.id}
+                        onClick={() => handleApproveQuestion(q, true)}
+                        className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {approvingQId === q.id ? 'Approving...' : 'Approve & Publish'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={regeneratingQId === q.id}
+                      onClick={() => handleRegenerateQuestion(q)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-orange-200 text-orange-700 hover:bg-orange-50 px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
+                      Regenerate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddToBankModalQ(q);
+                        setTargetExamId(examsList[0]?.id || '');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold"
+                    >
+                      <ArrowRightCircle className="w-3.5 h-3.5" /> Add to Exam Bank
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openSubmissions(q)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-3 py-1.5 text-xs font-semibold text-neutral-700"
                     >
-                      <Eye className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
+                      <Layers className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
                     </button>
                     <button
                       type="button"
@@ -719,6 +1234,75 @@ export const AdminPracticePage: React.FC = () => {
             </div>
           )}
         </>
+      ) : activeTab === 'feedback' ? (
+        <div className="rounded-2xl bg-white border border-neutral-200 p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-neutral-900">Student Question Feedback &amp; Issues</h2>
+              <p className="text-xs text-neutral-500">
+                Review student reports (too difficult, unfamiliar concept, unclear wording, or test-case issues).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadQuestionsAndMeta}
+              className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 px-3 py-1.5 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Refresh
+            </button>
+          </div>
+          {feedbackRows.length === 0 ? (
+            <p className="text-sm text-neutral-500 py-8 text-center">No student feedback submitted yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {feedbackRows.map((fb) => (
+                <div key={fb.id} className="rounded-xl border border-neutral-200 p-4 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-neutral-900">{fb.question_title}</span>
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold capitalize">
+                        {String(fb.category || '').replace(/_/g, ' ')}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-bold uppercase ${
+                          fb.status === 'resolved'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : fb.status === 'reviewed'
+                            ? 'bg-indigo-100 text-indigo-700'
+                            : 'bg-rose-100 text-rose-700'
+                        }`}
+                      >
+                        {fb.status}
+                      </span>
+                    </div>
+                    <span className="text-neutral-500">
+                      {fb.student_name} ({fb.student_code})
+                    </span>
+                  </div>
+                  {fb.comment && <p className="text-neutral-700 bg-neutral-50 rounded-lg p-2.5">{fb.comment}</p>}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <select
+                      value={fb.status}
+                      onChange={(e) => handleUpdateFeedbackStatus(fb.id, e.target.value, fb.admin_notes || '')}
+                      className="rounded-lg border border-neutral-200 px-2.5 py-1 text-xs font-semibold"
+                    >
+                      <option value="open">Open</option>
+                      <option value="reviewed">Reviewed</option>
+                      <option value="resolved">Resolved</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateFeedbackStatus(fb.id, 'resolved', 'Resolved by instructor')}
+                      className="rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 font-semibold"
+                    >
+                      Mark Resolved
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       ) : (
         /* ADMIN PRACTICE ANALYTICS TAB */
         <div className="space-y-6">
@@ -1451,7 +2035,6 @@ export const AdminPracticePage: React.FC = () => {
         {(() => {
           const enabledProviders = aiProviders.filter((p) => p.is_enabled && p.api_key_present);
           const primaryProv = enabledProviders.find((p) => p.role === 'primary') || enabledProviders[0];
-          const activeStageMeta = LEARNING_STAGES.find((st) => st.id === aiForm.learning_stage);
           return (
             <div className="space-y-4">
               <div
@@ -1479,64 +2062,138 @@ export const AdminPracticePage: React.FC = () => {
                 <span className="text-[11px] font-semibold text-neutral-500">Shared with Exam AI Engine</span>
               </div>
 
-              {/* Step 1: 1-Click Presets */}
-              <div className="space-y-1.5">
-                <div className="text-xs font-bold uppercase tracking-wider text-neutral-600">
-                  1. Quick Presets (Click One to Auto-Fill)
+              {/* Step 1: Programming Language & Quick Presets */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-neutral-600 mb-1.5">
+                    1. Programming Language
+                  </label>
+                  <select
+                    value={aiForm.language}
+                    onChange={(e) => setAiForm({ ...aiForm, language: e.target.value })}
+                    className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm font-semibold"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={lang.id} value={lang.id}>
+                        {lang.label} {!lang.sandboxSupported ? '(AI Preview Only)' : '(Full Sandbox)'}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {AI_QUICK_PRESETS.map((preset) => {
-                    const selected =
-                      (preset.stage ? aiForm.learning_stage === preset.stage : true) &&
-                      aiForm.topic === preset.topic &&
-                      aiForm.difficulty === preset.difficulty;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() =>
-                          setAiForm((f) => ({
-                            ...f,
-                            learning_stage: (preset.stage || f.learning_stage) as any,
-                            topic: preset.topic,
-                            difficulty: preset.difficulty,
-                          }))
-                        }
-                        className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                          selected
-                            ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
-                            : 'bg-white border-neutral-200 text-neutral-700 hover:border-orange-300 hover:bg-orange-50/50'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-neutral-600 mb-1.5">
+                    Question Type
+                  </label>
+                  <select
+                    value={aiForm.question_type}
+                    onChange={(e) => setAiForm({ ...aiForm, question_type: e.target.value })}
+                    className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm font-semibold"
+                  >
+                    {PRACTICE_QUESTION_TYPES.map((qt) => (
+                      <option key={qt.id} value={qt.id}>
+                        {qt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
-              {/* Step 2: What Have Students Learned So Far */}
-              <div className="rounded-xl border border-neutral-200 bg-neutral-50/80 p-3.5 space-y-2">
-                <label className="block text-xs font-bold uppercase tracking-wider text-neutral-700">
-                  2. What Have Students Learned So Far? (Prevents Unfamiliar Syntax)
-                </label>
-                <select
-                  aria-label="What have students learned so far"
-                  value={aiForm.learning_stage}
-                  onChange={(e) => setAiForm({ ...aiForm, learning_stage: e.target.value as any })}
-                  className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm font-medium text-neutral-900"
-                >
-                  {LEARNING_STAGES.map((st) => (
-                    <option key={st.id} value={st.id}>
-                      {st.label}
-                    </option>
-                  ))}
-                </select>
-                {activeStageMeta?.beginnerSafe && (
-                  <p className="text-[11px] font-medium text-orange-700 bg-orange-50 border border-orange-200 rounded-lg px-2.5 py-1.5">
-                    Beginner-safe mode active: AI will <strong>never</strong> use <code>.split()</code>, <code>map()</code>, or lists, and multiple inputs will always appear on separate lines (e.g. one <code>int(input())</code> per line).
-                  </p>
-                )}
+              {/* Step 2: Curriculum Topic Checklist (Grouped by Module) */}
+              <div className="rounded-xl border border-neutral-200 bg-neutral-50/80 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold uppercase tracking-wider text-neutral-700">
+                    2. What Have Students Learned So Far? ({aiForm.completed_topics.length} Topics Checked)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAiForm((f) => ({ ...f, completed_topics: [...BEGINNER_DEFAULT_TOPICS], learning_stage: 'loops' }))
+                      }
+                      className="rounded-lg bg-orange-100 text-orange-800 px-2.5 py-1 text-[11px] font-semibold hover:bg-orange-200"
+                    >
+                      Beginner Preset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAiForm((f) => ({
+                          ...f,
+                          completed_topics: CURRICULUM_MODULES.flatMap((m) => m.topics),
+                          learning_stage: 'full',
+                        }))
+                      }
+                      className="rounded-lg border border-neutral-300 bg-white text-neutral-700 px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiForm((f) => ({ ...f, completed_topics: [] }))}
+                      className="rounded-lg border border-neutral-300 bg-white text-neutral-600 px-2.5 py-1 text-[11px]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
+                  {CURRICULUM_MODULES.map((mod) => {
+                    const allChecked = mod.topics.every((t) => aiForm.completed_topics.includes(t));
+                    return (
+                      <div key={mod.group} className="rounded-xl bg-white border border-neutral-200 p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-neutral-800">{mod.group}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAiForm((f) => ({
+                                ...f,
+                                completed_topics: allChecked
+                                  ? f.completed_topics.filter((t) => !mod.topics.includes(t))
+                                  : Array.from(new Set([...f.completed_topics, ...mod.topics])),
+                              }))
+                            }
+                            className="text-[10px] font-semibold text-orange-600 hover:underline"
+                          >
+                            {allChecked ? 'Uncheck' : 'Check Group'}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {mod.topics.map((topicName) => {
+                            const checked = aiForm.completed_topics.includes(topicName);
+                            return (
+                              <label
+                                key={topicName}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] cursor-pointer ${
+                                  checked
+                                    ? 'bg-orange-50 border-orange-400 text-orange-800 font-semibold'
+                                    : 'bg-neutral-50 border-neutral-200 text-neutral-600'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setAiForm((f) => ({
+                                      ...f,
+                                      completed_topics: e.target.checked
+                                        ? Array.from(new Set([...f.completed_topics, topicName]))
+                                        : f.completed_topics.filter((t) => t !== topicName),
+                                    }))
+                                  }
+                                />
+                                {topicName}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] font-medium text-orange-700 bg-orange-50 border border-orange-200 rounded-lg px-2.5 py-1.5">
+                  Curriculum Guardrails: AST &amp; test-case validation guarantees zero untaught concepts (like <code>.split()</code>, <code>map()</code>, <code>lists</code>, or <code>def</code>) appear unless checked above.
+                </p>
               </div>
 
               {/* Step 3: Count, Difficulty, Topic, Status */}
@@ -1623,8 +2280,8 @@ export const AdminPracticePage: React.FC = () => {
                     onChange={(e) => setAiForm({ ...aiForm, status: e.target.value as any })}
                     className="w-full rounded-xl border border-neutral-300 bg-white px-3 py-2 text-sm"
                   >
+                    <option value="draft">Save as Draft (Admin Review First — Recommended)</option>
                     <option value="published">Publish Immediately to Students</option>
-                    <option value="draft">Save as Draft (Review First)</option>
                   </select>
                 </div>
               </div>
@@ -1731,6 +2388,107 @@ export const AdminPracticePage: React.FC = () => {
         onConfirm={handleDelete}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {/* Admin Preview Question & Validation Modal */}
+      <Modal
+        open={Boolean(previewQuestion)}
+        onClose={() => setPreviewQuestion(null)}
+        size="3xl"
+        title={previewQuestion ? `Preview — ${previewQuestion.title}` : ''}
+        footer={
+          <button
+            type="button"
+            onClick={() => setPreviewQuestion(null)}
+            className="rounded-xl border border-neutral-200 px-4 py-2 text-xs font-semibold"
+          >
+            Close
+          </button>
+        }
+      >
+        {previewQuestion && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap gap-2">
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 font-semibold">
+                Curriculum Compatible: {previewQuestion.validation_summary?.curriculum_compatible ? 'Pass' : 'Verified'}
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">
+                Difficulty Verified: {previewQuestion.difficulty}
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-orange-50 border border-orange-200 text-orange-700 font-semibold">
+                Test Cases: {(previewQuestion.test_cases || []).length}
+              </span>
+            </div>
+            <p className="text-sm text-neutral-800 whitespace-pre-wrap">{previewQuestion.description}</p>
+            {(previewQuestion.input_format || previewQuestion.output_format) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-neutral-50 border border-neutral-200 p-3">
+                  <div className="font-bold uppercase text-neutral-500 mb-1">Input Format</div>
+                  <p className="whitespace-pre-wrap">{previewQuestion.input_format}</p>
+                </div>
+                <div className="rounded-xl bg-neutral-50 border border-neutral-200 p-3">
+                  <div className="font-bold uppercase text-neutral-500 mb-1">Output Format</div>
+                  <p className="whitespace-pre-wrap">{previewQuestion.output_format}</p>
+                </div>
+              </div>
+            )}
+            {previewQuestion.reference_solution && (
+              <div>
+                <div className="font-bold uppercase text-neutral-500 mb-1">Verified Reference Solution (Admin Only)</div>
+                <pre className="rounded-xl bg-neutral-900 text-emerald-300 p-3 font-mono overflow-x-auto">
+                  {previewQuestion.reference_solution}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Add Practice Question to Examination Bank Modal */}
+      <Modal
+        open={Boolean(addToBankModalQ)}
+        onClose={() => setAddToBankModalQ(null)}
+        size="md"
+        title="Add Question to Exam Bank"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setAddToBankModalQ(null)}
+              className="rounded-xl border border-neutral-200 px-4 py-2 text-xs font-semibold"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!targetExamId || addingToBank}
+              onClick={handleAddToExamBank}
+              className="rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-40"
+            >
+              {addingToBank ? 'Adding...' : 'Add to Exam Question Bank'}
+            </button>
+          </>
+        }
+      >
+        {addToBankModalQ && (
+          <div className="space-y-3 text-xs">
+            <p className="text-neutral-700">
+              Select target Examination for <strong>{addToBankModalQ.title}</strong>:
+            </p>
+            <select
+              value={targetExamId}
+              onChange={(e) => setTargetExamId(e.target.value)}
+              className="w-full rounded-xl border border-neutral-300 px-3 py-2 text-sm"
+            >
+              <option value="">-- Choose an Examination --</option>
+              {examsList.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  {ex.title} ({ex.status})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };

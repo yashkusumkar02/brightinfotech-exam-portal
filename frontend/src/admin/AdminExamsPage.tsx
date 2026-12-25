@@ -27,12 +27,18 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { Camera, ChevronDown, ChevronUp, Trash2, VideoOff } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import { Modal } from '../components/Modal';
 import { useToast } from '../contexts/ToastContext';
 import { apiRequest, downloadFileWithAuth } from '../services/api';
 import { Batch, Exam, Student } from '../types';
+import {
+  BEGINNER_DEFAULT_TOPICS,
+  CURRICULUM_MODULES,
+  SUPPORTED_LANGUAGES,
+} from '../utils/curriculum';
 
 function sanitizeExamFilename(title: string): string {
   const cleaned = (title || 'Exam').trim().replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -86,10 +92,14 @@ const DEFAULT_FORM = {
   title: '',
   description: '',
   course_name: 'Python Programming',
+  coding_language: 'python',
   batch_id: '',
   batch_ids: [] as string[],
   student_ids: [] as string[],
-  syllabus_topics_text: 'Variables, Data Types, Operators, Conditional Statements, For Loops, Functions',
+  excluded_student_ids: [] as string[],
+  proctoring_student_ids: null as string[] | null,
+  assign_all: false,
+  syllabus_topics_text: BEGINNER_DEFAULT_TOPICS.join(', '),
   syllabus_text: '',
   reference_study_material: '',
   exam_date: new Date().toISOString().slice(0, 10),
@@ -120,6 +130,10 @@ const DEFAULT_FORM = {
   detect_no_face: true,
   require_microphone: false,
   capture_evidence: false,
+  proctor_browser_visibility: true,
+  proctor_copy_paste_restrict: true,
+  proctor_camera_disconnect_alert: true,
+  proctor_auto_submit_timer: true,
   evidence_retention_days: 30,
   allow_question_pool_reuse: false,
   selected_ai_provider: '',
@@ -145,9 +159,14 @@ export const AdminExamsPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   const [showModal, setShowModal] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4 | 5 | 6>(1);
   const [editing, setEditing] = useState<Exam | null>(null);
   const [form, setForm] = useState({ ...DEFAULT_FORM });
   const [studentSearch, setStudentSearch] = useState('');
+  const [proctorSearch, setProctorSearch] = useState('');
+  const [monitorFilter, setMonitorFilter] = useState<string>('all');
+  const [editingBankQ, setEditingBankQ] = useState<any | null>(null);
+  const [savingBankQ, setSavingBankQ] = useState(false);
   const [initialAssignedIds, setInitialAssignedIds] = useState<string[]>([]);
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const [submittingExam, setSubmittingExam] = useState(false);
@@ -241,11 +260,16 @@ export const AdminExamsPage: React.FC = () => {
     setEditing(null);
     setInitialAssignedIds([]);
     setStudentSearch('');
+    setProctorSearch('');
+    setWizardStep(1);
     setForm({
       ...DEFAULT_FORM,
       exam_date: new Date().toISOString().slice(0, 10),
       batch_ids: [],
       student_ids: [],
+      excluded_student_ids: [],
+      proctoring_student_ids: null,
+      assign_all: false,
     });
     setShowModal(true);
   };
@@ -256,14 +280,20 @@ export const AdminExamsPage: React.FC = () => {
     const exBatchIds = ex.batch_ids && ex.batch_ids.length > 0 ? ex.batch_ids : ex.batch_id ? [ex.batch_id] : [];
     setInitialAssignedIds(assignedIds);
     setStudentSearch('');
+    setProctorSearch('');
+    setWizardStep(1);
     setForm({
       ...DEFAULT_FORM,
       title: ex.title,
       description: ex.description || '',
       course_name: ex.course_name,
+      coding_language: ex.coding_language || 'python',
       batch_id: ex.batch_id || '',
       batch_ids: exBatchIds,
       student_ids: assignedIds,
+      excluded_student_ids: [],
+      proctoring_student_ids: ex.proctoring_enabled_student_ids || assignedIds,
+      assign_all: false,
       syllabus_topics_text: (ex.syllabus_topics || []).join(', '),
       syllabus_text: '',
       reference_study_material: ex.reference_study_material || '',
@@ -295,6 +325,10 @@ export const AdminExamsPage: React.FC = () => {
       detect_no_face: ex.detect_no_face ?? true,
       require_microphone: ex.require_microphone ?? false,
       capture_evidence: ex.capture_evidence ?? false,
+      proctor_browser_visibility: ex.proctor_browser_visibility ?? true,
+      proctor_copy_paste_restrict: ex.proctor_copy_paste_restrict ?? true,
+      proctor_camera_disconnect_alert: ex.proctor_camera_disconnect_alert ?? true,
+      proctor_auto_submit_timer: ex.proctor_auto_submit_timer ?? true,
       evidence_retention_days: ex.evidence_retention_days ?? 30,
       allow_question_pool_reuse: ex.allow_question_pool_reuse ?? false,
       selected_ai_provider: ex.selected_ai_provider || '',
@@ -398,11 +432,20 @@ export const AdminExamsPage: React.FC = () => {
 
     setSubmittingExam(true);
     try {
-      const targetStudentIds = Array.from(new Set(form.student_ids));
+      const activeStudentIdsAll = students.filter((s) => s.is_active).map((s) => s.id);
+      const excludedSet = new Set(form.excluded_student_ids || []);
+      const baseAssigned = form.assign_all ? activeStudentIdsAll : form.student_ids;
+      const targetStudentIds = Array.from(new Set(baseAssigned)).filter((id) => !excludedSet.has(id));
       const fullSelectedBatchIds = form.batch_ids.filter((bid) => {
         const members = getActiveBatchStudentIds(bid);
         return members.length > 0 && members.every((sid) => targetStudentIds.includes(sid));
       });
+      const resolvedProctoringIds =
+        form.proctoring_student_ids !== null
+          ? form.proctoring_student_ids.filter((id) => targetStudentIds.includes(id))
+          : form.require_camera_proctoring
+          ? targetStudentIds
+          : [];
 
       let savedExam: Exam;
       if (editing && (editing.status === 'live' || editing.status === 'active' || editing.status === 'completed')) {
@@ -415,6 +458,8 @@ export const AdminExamsPage: React.FC = () => {
             results_released: form.results_released,
             batch_ids: fullSelectedBatchIds,
             student_ids: targetStudentIds,
+            excluded_student_ids: Array.from(excludedSet),
+            proctoring_student_ids: resolvedProctoringIds,
           }),
         });
         showToast('Examination schedule updated.', 'success');
@@ -423,9 +468,12 @@ export const AdminExamsPage: React.FC = () => {
           title: form.title,
           description: form.description || null,
           course_name: form.course_name,
+          coding_language: form.coding_language || 'python',
           batch_id: fullSelectedBatchIds.length === 1 ? fullSelectedBatchIds[0] : null,
           batch_ids: fullSelectedBatchIds,
           student_ids: targetStudentIds,
+          excluded_student_ids: Array.from(excludedSet),
+          proctoring_student_ids: resolvedProctoringIds,
           syllabus_topics: form.syllabus_topics_text
             .split(',')
             .map((t) => t.trim())
@@ -464,6 +512,10 @@ export const AdminExamsPage: React.FC = () => {
           detect_no_face: form.detect_no_face,
           require_microphone: form.require_microphone,
           capture_evidence: form.capture_evidence,
+          proctor_browser_visibility: form.proctor_browser_visibility,
+          proctor_copy_paste_restrict: form.proctor_copy_paste_restrict,
+          proctor_camera_disconnect_alert: form.proctor_camera_disconnect_alert,
+          proctor_auto_submit_timer: form.proctor_auto_submit_timer,
           evidence_retention_days: Number(form.evidence_retention_days || 30),
           allow_question_pool_reuse: form.allow_question_pool_reuse,
           selected_ai_provider: form.selected_ai_provider || null,
@@ -706,6 +758,114 @@ export const AdminExamsPage: React.FC = () => {
     }
   };
 
+  const handleSaveEditedBankQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!viewExam || !editingBankQ) return;
+    setSavingBankQ(true);
+    try {
+      await apiRequest(`/admin/exams/${viewExam.id}/questions/${editingBankQ.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          question_text: editingBankQ.question_text,
+          topic: editingBankQ.topic,
+          difficulty: editingBankQ.difficulty,
+          code_snippet: editingBankQ.code_snippet || null,
+          marks: Number(editingBankQ.marks || 1),
+          options: editingBankQ.options,
+          correct_answer: editingBankQ.correct_answer,
+          explanation: editingBankQ.explanation,
+          starter_code: editingBankQ.starter_code,
+          reference_solution: editingBankQ.reference_solution,
+          input_description: editingBankQ.input_description,
+          output_description: editingBankQ.output_description,
+          constraints: editingBankQ.constraints,
+        }),
+      });
+      showToast('Exam question updated & curriculum-validated.', 'success');
+      setEditingBankQ(null);
+      await fetchWorkspaceSection(viewExam, 'bank');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update exam question', 'error');
+    } finally {
+      setSavingBankQ(false);
+    }
+  };
+
+  const handleDeleteBankQuestion = async (questionId: string) => {
+    if (!viewExam) return;
+    try {
+      await apiRequest(`/admin/exams/${viewExam.id}/questions/${questionId}`, { method: 'DELETE' });
+      showToast('Question deleted from exam bank.', 'success');
+      await fetchWorkspaceSection(viewExam, 'bank');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to delete question', 'error');
+    }
+  };
+
+  const handleMoveBankQuestion = async (idx: number, dir: -1 | 1) => {
+    if (!viewExam) return;
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= questionBank.length) return;
+    const nextOrder = [...questionBank];
+    const [item] = nextOrder.splice(idx, 1);
+    nextOrder.splice(targetIdx, 0, item);
+    setQuestionBank(nextOrder);
+    try {
+      await apiRequest(`/admin/exams/${viewExam.id}/question-bank/reorder`, {
+        method: 'POST',
+        body: JSON.stringify({ question_ids: nextOrder.map((q) => q.id) }),
+      });
+    } catch (err: any) {
+      showToast(err.message || 'Failed to reorder questions', 'error');
+      await fetchWorkspaceSection(viewExam, 'bank');
+    }
+  };
+
+  const handleToggleStudentCamera = async (studentId: string, enabled: boolean) => {
+    if (!viewExam) return;
+    try {
+      const updated = await apiRequest<any>(`/admin/exams/${viewExam.id}/proctoring-students`, {
+        method: 'PUT',
+        body: JSON.stringify({ student_settings: { [studentId]: enabled } }),
+      });
+      setAssignmentsData({ exam: viewExam, ...updated });
+      showToast(`Camera proctoring ${enabled ? 'enabled' : 'disabled'} for student.`, 'success');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update student proctoring', 'error');
+    }
+  };
+
+  const handleBulkStudentCamera = async (enabled: boolean) => {
+    if (!viewExam) return;
+    try {
+      const updated = await apiRequest<any>(`/admin/exams/${viewExam.id}/proctoring-students`, {
+        method: 'PUT',
+        body: JSON.stringify({ select_all: enabled }),
+      });
+      setAssignmentsData({ exam: viewExam, ...updated });
+      showToast(`Camera proctoring ${enabled ? 'enabled' : 'disabled'} for all assigned students.`, 'success');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update bulk proctoring', 'error');
+    }
+  };
+
+  const handleReviewMonitoringEvent = async (
+    eventId: string,
+    reviewStatus: 'confirmed' | 'dismissed',
+  ) => {
+    if (!monitoringData?.exam) return;
+    try {
+      await apiRequest(`/admin/exams/${monitoringData.exam.id}/monitoring/events/${eventId}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ review_status: reviewStatus }),
+      });
+      showToast(`Alert marked ${reviewStatus}.`, 'success');
+      await openMonitoring(monitoringData.exam);
+    } catch (err: any) {
+      showToast(err.message || 'Failed to review monitoring event', 'error');
+    }
+  };
+
   const handlePreviewStudentPaper = async (paperId: string) => {
     if (!viewExam) return;
     try {
@@ -866,9 +1026,6 @@ export const AdminExamsPage: React.FC = () => {
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {exams.map((ex) => {
               const totalQs = ex.mcq_count + ex.output_count + ex.coding_count;
-              const latestStart =
-                ex.latest_start_time?.slice(0, 5) ||
-                formatMinutesHHMM(parseTimeMinutes(ex.end_time.slice(0, 5)) - ex.duration_minutes);
               return (
                 <tr key={ex.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
                   <td className="px-4 py-3">
@@ -898,7 +1055,7 @@ export const AdminExamsPage: React.FC = () => {
                   <td className="px-4 py-3 text-xs">
                     <div>{ex.exam_date} ({ex.start_time.slice(0, 5)}–{ex.end_time.slice(0, 5)} IST)</div>
                     <div className="text-[11px] text-slate-400">
-                      {ex.duration_minutes} mins • Latest Start: {latestStart}
+                      {ex.duration_minutes} mins • Hard Close: {ex.end_time.slice(0, 5)} IST
                     </div>
                   </td>
                   <td className="px-4 py-3">
@@ -1063,21 +1220,68 @@ export const AdminExamsPage: React.FC = () => {
             {editing ? 'Update Examination' : 'Create Smart Pre-Generated Examination'}
           </span>
         }
-        subtitle="Step 1: Configure syllabus & students -> Step 2: Pre-generate shared bank & student papers -> Step 3: Publish & export Excel codes."
+        subtitle={`Step ${wizardStep} of 6: Guided Exam Configuration -> Pre-generate Questions -> Preview -> Assign & Proctoring -> Publish`}
+        subheader={
+          <div className="flex flex-wrap gap-1.5 text-[11px]">
+            {(
+              [
+                { step: 1, label: '1. Basic Details' },
+                { step: 2, label: '2. Curriculum' },
+                { step: 3, label: '3. Distribution' },
+                { step: 4, label: '4. Students & Camera' },
+                { step: 5, label: '5. Security' },
+                { step: 6, label: '6. Confirm' },
+              ] as const
+            ).map((s) => (
+              <button
+                key={s.step}
+                type="button"
+                onClick={() => setWizardStep(s.step)}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                  wizardStep === s.step
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : wizardStep > s.step
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        }
         footer={
           <>
             <button
               type="button"
               disabled={submittingExam}
               onClick={() => setShowModal(false)}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold"
             >
               Cancel
             </button>
+            {wizardStep > 1 && (
+              <button
+                type="button"
+                onClick={() => setWizardStep((s) => Math.max(1, s - 1) as any)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold"
+              >
+                Previous
+              </button>
+            )}
+            {wizardStep < 6 && (
+              <button
+                type="button"
+                onClick={() => setWizardStep((s) => Math.min(6, s + 1) as any)}
+                className="rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-semibold"
+              >
+                Next Step
+              </button>
+            )}
             <button
               type="submit"
               disabled={submittingExam || !scheduleValidation.valid}
-              className="rounded-xl bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 text-sm font-semibold disabled:opacity-40"
+              className="rounded-xl bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-40"
             >
               {editing ? 'Save Changes' : 'Save as Draft'}
             </button>
@@ -1086,504 +1290,679 @@ export const AdminExamsPage: React.FC = () => {
                 type="button"
                 disabled={submittingExam || !scheduleValidation.valid}
                 onClick={(e) => saveExam(e, true)}
-                className="rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-sm font-semibold disabled:opacity-40"
+                className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold disabled:opacity-40"
               >
-                Save &amp; Prepare Question Papers
+                Save &amp; Generate Papers
               </button>
             )}
           </>
         }
       >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs font-semibold">Exam Name *</label>
-                  <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Python Mid-Term Assessment" className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold">Subject / Course *</label>
-                  <input required value={form.course_name} onChange={(e) => setForm({ ...form, course_name: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
-                </div>
-              </div>
+              {(() => {
+                const activeStudentsAll = students.filter((st) => st.is_active);
+                const checkedTopics = form.syllabus_topics_text
+                  .split(',')
+                  .map((t) => t.trim())
+                  .filter(Boolean);
+                const toggleCurriculumTopic = (topicName: string, checked: boolean) => {
+                  const next = checked
+                    ? Array.from(new Set([...checkedTopics, topicName]))
+                    : checkedTopics.filter((t) => t.toLowerCase() !== topicName.toLowerCase());
+                  setForm((f) => ({ ...f, syllabus_topics_text: next.join(', ') }));
+                };
+                const excludedSet = new Set(form.excluded_student_ids || []);
+                const assignedEffectiveList = (
+                  form.assign_all
+                    ? activeStudentsAll
+                    : activeStudentsAll.filter((s) => form.student_ids.includes(s.id))
+                ).filter((s) => !excludedSet.has(s.id));
+                const assignedEffectiveIds = assignedEffectiveList.map((s) => s.id);
+                const proctoringSet = new Set(
+                  form.proctoring_student_ids !== null
+                    ? form.proctoring_student_ids
+                    : form.require_camera_proctoring
+                    ? assignedEffectiveIds
+                    : [],
+                );
 
-              {/* Strict Student-Wise & Multi-Batch Assignment */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 space-y-3 bg-slate-50/60 dark:bg-slate-800/40">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-xs font-bold uppercase text-slate-700 dark:text-slate-200">
-                      Assign Students &amp; Batches
-                    </h3>
-                    <p className="text-[11px] text-slate-500">
-                      Examinations stay hidden from unassigned students. Papers will be pre-generated for all assigned active students.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      disabled={form.batch_ids.length === 0}
-                      onClick={selectAllInSelectedBatches}
-                      className="rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 px-2.5 py-1 text-[11px] font-semibold"
-                    >
-                      Select All in Selected Batches
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setForm((f) => ({ ...f, batch_ids: [], student_ids: [] }))}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
-                    >
-                      Clear Selection
-                    </button>
-                  </div>
-                </div>
+                return (
+                  <div className="space-y-4">
+                    {/* STEP 1: Basic Exam Details & IST Schedule */}
+                    {wizardStep === 1 && (
+                      <div className="space-y-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="sm:col-span-2">
+                            <label className="text-xs font-semibold">Exam Name *</label>
+                            <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Python Mid-Term Assessment" className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
+                          </div>
+                          <div>
+                            <label className="text-xs font-semibold">Programming Language *</label>
+                            <select
+                              value={form.coding_language}
+                              onChange={(e) => setForm({ ...form, coding_language: e.target.value })}
+                              className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm"
+                            >
+                              {SUPPORTED_LANGUAGES.map((lang) => (
+                                <option key={lang.id} value={lang.id}>
+                                  {lang.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2">
-                    <div className="text-slate-500">Students in Batches</div>
-                    <div className="text-sm font-bold">{studentsInSelectedBatchesCount}</div>
-                  </div>
-                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2">
-                    <div className="text-slate-500">Already Assigned</div>
-                    <div className="text-sm font-bold text-indigo-600">{alreadyAssignedCount}</div>
-                  </div>
-                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2">
-                    <div className="text-slate-500">Newly Selected</div>
-                    <div className="text-sm font-bold text-emerald-600">{newlySelectedCount}</div>
-                  </div>
-                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2">
-                    <div className="text-slate-500">Total Eligible</div>
-                    <div className="text-sm font-bold">{totalEligibleCount}</div>
-                  </div>
-                </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-xs font-semibold">Subject / Course *</label>
+                            <input required value={form.course_name} onChange={(e) => setForm({ ...form, course_name: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
+                          </div>
+                          <div>
+                            <label className="text-xs font-semibold">Passing % (Pass Marks: {((form.total_marks * form.passing_percentage) / 100).toFixed(1)})</label>
+                            <input type="number" min={0} max={100} value={form.passing_percentage} onChange={(e) => setForm({ ...form, passing_percentage: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-sm" />
+                          </div>
+                        </div>
 
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block mb-1">
-                    Select Batch(es)
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    {batches.map((b) => {
-                      const checked = form.batch_ids.includes(b.id);
-                      return (
-                        <label
-                          key={b.id}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer transition ${
-                            checked
-                              ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => toggleBatchSelection(b.id, e.target.checked)}
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                            <div>
+                              <label className="text-xs font-semibold">Exam Date (IST)</label>
+                              <input type="date" required value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
+                            </div>
+                            <div>
+                              <label className="text-xs font-semibold">Start Time (IST)</label>
+                              <input type="time" required value={form.start_time} onChange={(e) => setForm({ ...form, start_time: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
+                            </div>
+                            <div>
+                              <label className="text-xs font-semibold">End Time (IST)</label>
+                              <input type="time" required value={form.end_time} onChange={(e) => setForm({ ...form, end_time: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
+                            </div>
+                            <div>
+                              <label className="text-xs font-semibold">Duration (Mins)</label>
+                              <input type="number" min={5} required value={form.duration_minutes} onChange={(e) => setForm({ ...form, duration_minutes: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
+                            </div>
+                            <div>
+                              <label className="text-xs font-semibold">Total Marks</label>
+                              <input type="number" min={1} required value={form.total_marks} onChange={(e) => setForm({ ...form, total_marks: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
+                            </div>
+                          </div>
+                          <div className={`text-xs px-3 py-1.5 rounded-xl flex items-center gap-2 ${scheduleValidation.valid ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'}`}>
+                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                            {scheduleValidation.valid ? (
+                              <span>
+                                <strong>Timezone: Asia/Kolkata (IST)</strong> — Latest Student Start Time:{' '}
+                                <strong className="font-mono">{scheduleValidation.latestStart} IST</strong>
+                              </span>
+                            ) : (
+                              <span>{scheduleValidation.message}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="text-xs font-semibold">Exam Instructions</label>
+                          <textarea rows={2} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* STEP 2: Curriculum Topic Checklist & Reference Study Material */}
+                    {wizardStep === 2 && (
+                      <div className="space-y-3">
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-3 border border-slate-200 dark:border-slate-700">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h3 className="text-xs font-bold uppercase text-slate-700 dark:text-slate-200">
+                                Student Learning Level — Select Taught Topics ({checkedTopics.length} selected)
+                              </h3>
+                              <p className="text-[11px] text-slate-500">
+                                AI question generation &amp; AST validation will strictly forbid untaught syntax (e.g. .split(), map(), lists, def) unless checked here.
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setForm((f) => ({ ...f, syllabus_topics_text: BEGINNER_DEFAULT_TOPICS.join(', ') }))}
+                                className="rounded-lg bg-orange-50 text-orange-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-orange-100"
+                              >
+                                Beginner Preset
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setForm((f) => ({
+                                    ...f,
+                                    syllabus_topics_text: CURRICULUM_MODULES.flatMap((m) => m.topics).join(', '),
+                                  }))
+                                }
+                                className="rounded-lg border border-slate-300 dark:border-slate-600 px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                Select All
+                              </button>
+                              <label className="cursor-pointer inline-flex items-center gap-1 rounded-lg bg-indigo-50 text-indigo-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-indigo-100">
+                                <FileUp className="w-3.5 h-3.5" />
+                                {uploadingDoc ? 'Parsing...' : 'Upload PDF/DOCX'}
+                                <input type="file" accept=".pdf,.docx,.txt,.md" className="hidden" onChange={handleSyllabusDocUpload} />
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
+                            {CURRICULUM_MODULES.map((mod) => {
+                              const allChecked = mod.topics.every((t) =>
+                                checkedTopics.some((ct) => ct.toLowerCase() === t.toLowerCase()),
+                              );
+                              return (
+                                <div key={mod.group} className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2.5 space-y-1.5">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-bold">{mod.group}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const next = allChecked
+                                          ? checkedTopics.filter((ct) => !mod.topics.some((t) => t.toLowerCase() === ct.toLowerCase()))
+                                          : Array.from(new Set([...checkedTopics, ...mod.topics]));
+                                        setForm((f) => ({ ...f, syllabus_topics_text: next.join(', ') }));
+                                      }}
+                                      className="text-[10px] font-semibold text-indigo-600 hover:underline"
+                                    >
+                                      {allChecked ? 'Uncheck' : 'Check Group'}
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {mod.topics.map((topicName) => {
+                                      const checked = checkedTopics.some((ct) => ct.toLowerCase() === topicName.toLowerCase());
+                                      return (
+                                        <label
+                                          key={topicName}
+                                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] cursor-pointer ${
+                                            checked
+                                              ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200 font-semibold'
+                                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                          }`}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) => toggleCurriculumTopic(topicName, e.target.checked)}
+                                          />
+                                          {topicName}
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] font-semibold text-slate-500 block mb-1">
+                              Active Topics List (editable comma-separated)
+                            </label>
+                            <input
+                              value={form.syllabus_topics_text}
+                              onChange={(e) => setForm({ ...form, syllabus_topics_text: e.target.value })}
+                              placeholder="Comma-separated topics"
+                              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                            />
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={form.syllabus_text}
+                            onChange={(e) => setForm({ ...form, syllabus_text: e.target.value })}
+                            placeholder="Optional extracted syllabus document text..."
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
                           />
-                          <span>{b.name} ({b.student_count})</span>
-                        </label>
-                      );
-                    })}
-                    {batches.length === 0 && <span className="text-xs text-slate-400">No batches available.</span>}
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      Individual Students ({form.student_ids.length} selected)
-                    </label>
-                    <input
-                      type="text"
-                      value={studentSearch}
-                      onChange={(e) => setStudentSearch(e.target.value)}
-                      placeholder="Filter students by name, code, email..."
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs w-full sm:w-60"
-                    />
-                  </div>
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 max-h-40 overflow-y-auto overscroll-contain grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
-                    {students
-                      .filter((st) => st.is_active)
-                      .filter((st) => {
-                        const q = studentSearch.trim().toLowerCase();
-                        if (!q) return true;
-                        return (
-                          st.full_name.toLowerCase().includes(q) ||
-                          st.student_code.toLowerCase().includes(q) ||
-                          st.email.toLowerCase().includes(q)
-                        );
-                      })
-                      .map((st) => (
-                        <label key={st.id} className="flex items-center gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800 px-1.5 py-1 rounded">
-                          <input
-                            type="checkbox"
-                            checked={form.student_ids.includes(st.id)}
-                            onChange={(e) => {
-                              setForm((f) => ({
-                                ...f,
-                                student_ids: e.target.checked
-                                  ? [...f.student_ids, st.id]
-                                  : f.student_ids.filter((id) => id !== st.id),
-                              }));
-                            }}
+                          <textarea
+                            rows={2}
+                            value={form.reference_study_material}
+                            onChange={(e) => setForm({ ...form, reference_study_material: e.target.value })}
+                            placeholder="Reference Study Material / Definitions / Examples..."
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
                           />
-                          <span className="truncate">{st.full_name} ({st.student_code})</span>
-                        </label>
-                      ))}
-                  </div>
-                </div>
+                        </div>
+                      </div>
+                    )}
 
-                {form.student_ids.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pt-1">
-                    {form.student_ids.map((sid) => {
-                      const st = students.find((s) => s.id === sid);
-                      if (!st) return null;
-                      return (
-                        <span
-                          key={sid}
-                          className="inline-flex items-center gap-1 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-200 px-2.5 py-0.5 text-[11px] font-medium"
-                        >
-                          {st.full_name}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setForm((f) => ({ ...f, student_ids: f.student_ids.filter((id) => id !== sid) }))
-                            }
-                            aria-label={`Remove ${st.full_name}`}
-                            className="hover:text-rose-600"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+                    {/* STEP 3: Question Distribution & AI Settings */}
+                    {wizardStep === 3 && (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 space-y-3">
+                          <div className="flex justify-between items-center text-xs">
+                            <span className="font-bold uppercase text-slate-600 dark:text-slate-300">
+                              Question Type Distribution (MCQ, Output Prediction, Coding)
+                            </span>
+                            <span className="font-bold text-indigo-600">
+                              Total Questions: {totalQuestionCount} • Total Marks: {form.total_marks}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                            <label>MCQ Count
+                              <input
+                                type="number"
+                                min={0}
+                                value={form.mcq_count}
+                                onChange={(e) => {
+                                  const val = Math.max(0, Number(e.target.value));
+                                  const nextTotal = val + Number(form.output_count || 0) + Number(form.coding_count || 0);
+                                  const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
+                                  setForm({ ...form, mcq_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
+                                }}
+                                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
+                              />
+                            </label>
+                            <label>Output Prediction Count
+                              <input
+                                type="number"
+                                min={0}
+                                value={form.output_count}
+                                onChange={(e) => {
+                                  const val = Math.max(0, Number(e.target.value));
+                                  const nextTotal = Number(form.mcq_count || 0) + val + Number(form.coding_count || 0);
+                                  const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
+                                  setForm({ ...form, output_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
+                                }}
+                                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
+                              />
+                            </label>
+                            <label>Programming / Coding Count
+                              <input
+                                type="number"
+                                min={0}
+                                value={form.coding_count}
+                                onChange={(e) => {
+                                  const val = Math.max(0, Number(e.target.value));
+                                  const nextTotal = Number(form.mcq_count || 0) + Number(form.output_count || 0) + val;
+                                  const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
+                                  setForm({ ...form, coding_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
+                                }}
+                                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
+                              />
+                            </label>
+                          </div>
 
-              {/* Syllabus & Reference Study Material */}
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-3 border border-slate-200 dark:border-slate-700">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                    Syllabus Topics &amp; Reference Study Material
-                  </label>
-                  <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 text-indigo-700 px-3 py-1 text-xs font-semibold hover:bg-indigo-100">
-                    <FileUp className="w-3.5 h-3.5" />
-                    {uploadingDoc ? 'Parsing Document...' : 'Upload Syllabus PDF / DOCX / TXT'}
-                    <input type="file" accept=".pdf,.docx,.txt,.md" className="hidden" onChange={handleSyllabusDocUpload} />
-                  </label>
-                </div>
-                <input
-                  value={form.syllabus_topics_text}
-                  onChange={(e) => setForm({ ...form, syllabus_topics_text: e.target.value })}
-                  placeholder="Comma-separated topics (e.g. Variables, Loops, Functions, Dictionaries)"
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm"
-                />
-                <textarea
-                  rows={2}
-                  value={form.syllabus_text}
-                  onChange={(e) => setForm({ ...form, syllabus_text: e.target.value })}
-                  placeholder="Optional extracted syllabus document text..."
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
-                />
-                <textarea
-                  rows={2}
-                  value={form.reference_study_material}
-                  onChange={(e) => setForm({ ...form, reference_study_material: e.target.value })}
-                  placeholder="Reference Study Material / Key Definitions / Code Examples (AI strictly stays inside this syllabus scope)..."
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
-                />
-              </div>
+                          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                            <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
+                              <span className="font-semibold">Difficulty Breakdown (Easy + Medium + Hard = {difficultySum})</span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const d = distributeDifficultyCounts(totalQuestionCount, 100, 0, 0);
+                                    setForm({ ...form, easy_pct: 100, medium_pct: 0, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'easy' });
+                                  }}
+                                  className="rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-100"
+                                >
+                                  Beginner (100% Easy)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const d = distributeDifficultyCounts(totalQuestionCount, 70, 30, 0);
+                                    setForm({ ...form, easy_pct: 70, medium_pct: 30, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'mixed' });
+                                  }}
+                                  className="rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-indigo-100"
+                                >
+                                  First-Time Learner (70/30)
+                                </button>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-3 gap-3 text-xs">
+                              <label>Easy Count
+                                <input type="number" min={0} value={form.easy_count} onChange={(e) => setForm({ ...form, easy_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
+                              </label>
+                              <label>Medium Count
+                                <input type="number" min={0} value={form.medium_count} onChange={(e) => setForm({ ...form, medium_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
+                              </label>
+                              <label>Hard Count
+                                <input type="number" min={0} value={form.hard_count} onChange={(e) => setForm({ ...form, hard_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
+                              </label>
+                            </div>
+                          </div>
+                        </div>
 
-              {/* IST Schedule & Marks */}
-              <div className="space-y-2">
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                  <div>
-                    <label className="text-xs font-semibold">Exam Date (IST)</label>
-                    <input type="date" required value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold">Start Time (IST)</label>
-                    <input type="time" required value={form.start_time} onChange={(e) => setForm({ ...form, start_time: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold">End Time (IST)</label>
-                    <input type="time" required value={form.end_time} onChange={(e) => setForm({ ...form, end_time: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold">Duration (Mins)</label>
-                    <input type="number" min={5} required value={form.duration_minutes} onChange={(e) => setForm({ ...form, duration_minutes: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold">Total Marks</label>
-                    <input type="number" min={1} required value={form.total_marks} onChange={(e) => setForm({ ...form, total_marks: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-2 text-xs" />
-                  </div>
-                </div>
-                <div className={`text-xs px-3 py-1.5 rounded-xl flex items-center gap-2 ${scheduleValidation.valid ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'}`}>
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  {scheduleValidation.valid ? (
-                    <span>
-                      <strong>Timezone: Asia/Kolkata (IST)</strong> — Latest Student Start Time:{' '}
-                      <strong className="font-mono">{scheduleValidation.latestStart} IST</strong> (End Time minus {form.duration_minutes} mins)
-                    </span>
-                  ) : (
-                    <span>{scheduleValidation.message}</span>
-                  )}
-                </div>
-              </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                          <div>
+                            <label className="font-semibold">Preferred AI Provider</label>
+                            <select value={form.selected_ai_provider} onChange={(e) => setForm({ ...form, selected_ai_provider: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2">
+                              <option value="">Auto Priority / Failover Chain</option>
+                              {aiProviders
+                                .filter((p) => p.is_enabled)
+                                .map((p) => (
+                                  <option key={p.provider} value={p.provider}>
+                                    {p.display_name} ({p.model_name})
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="font-semibold">Bank Reserve Ratio ({form.paper_reserve_ratio}x)</label>
+                            <input type="number" min={1} max={3} step={0.1} value={form.paper_reserve_ratio} onChange={(e) => setForm({ ...form, paper_reserve_ratio: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
+                          </div>
+                          <div>
+                            <label className="font-semibold">Max Exam Token Budget</label>
+                            <input type="number" min={5000} placeholder="Default 200,000" value={form.max_tokens_budget} onChange={(e) => setForm({ ...form, max_tokens_budget: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="text-xs font-semibold">Passing % (Marks: {((form.total_marks * form.passing_percentage) / 100).toFixed(1)})</label>
-                  <input type="number" min={0} max={100} value={form.passing_percentage} onChange={(e) => setForm({ ...form, passing_percentage: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold">Preferred Pre-Gen AI Provider</label>
-                  <select value={form.selected_ai_provider} onChange={(e) => setForm({ ...form, selected_ai_provider: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs">
-                    <option value="">Auto Priority / Failover Chain</option>
-                    {aiProviders
-                      .filter((p) => p.is_enabled)
-                      .map((p) => (
-                        <option key={p.provider} value={p.provider}>
-                          {p.display_name} ({p.model_name})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="text-xs font-semibold">Bank Reserve Ratio ({form.paper_reserve_ratio}x)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={3}
-                    step={0.1}
-                    value={form.paper_reserve_ratio}
-                    onChange={(e) => setForm({ ...form, paper_reserve_ratio: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs"
-                  />
-                </div>
-              </div>
+                    {/* STEP 4: Student Assignment & Per-Student Camera Proctoring */}
+                    {wizardStep === 4 && (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 space-y-3 bg-slate-50/60 dark:bg-slate-800/40">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h3 className="text-xs font-bold uppercase text-slate-700 dark:text-slate-200">
+                                Assign Students &amp; Batches
+                              </h3>
+                              <p className="text-[11px] text-slate-500">
+                                Assign all active students, entire batches, or individual students, and optionally exclude any student.
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setForm((f) => ({ ...f, assign_all: !f.assign_all, excluded_student_ids: [] }))}
+                                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                                  form.assign_all
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-white border border-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {form.assign_all ? 'All Active Selected ✓' : `Select All Active (${activeStudentsAll.length})`}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={form.batch_ids.length === 0}
+                                onClick={selectAllInSelectedBatches}
+                                className="rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                Select Batches
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setForm((f) => ({ ...f, assign_all: false, batch_ids: [], student_ids: [], excluded_student_ids: [] }))}
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-600"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          </div>
 
-              {/* Strictly 3 Supported Question Types */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 space-y-3">
-                <div className="flex justify-between items-center text-xs">
-                  <span className="font-bold uppercase text-slate-600 dark:text-slate-300">
-                    Question Type Distribution (Strictly 3 Core Types)
-                  </span>
-                  <span className="font-bold text-indigo-600">Total Questions: {totalQuestionCount}</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <label>MCQ Count
-                    <input
-                      type="number"
-                      min={0}
-                      value={form.mcq_count}
-                      onChange={(e) => {
-                        const val = Math.max(0, Number(e.target.value));
-                        const nextTotal = val + Number(form.output_count || 0) + Number(form.coding_count || 0);
-                        const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
-                        setForm({ ...form, mcq_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                      }}
-                      className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
-                    />
-                  </label>
-                  <label>Output Prediction Count
-                    <input
-                      type="number"
-                      min={0}
-                      value={form.output_count}
-                      onChange={(e) => {
-                        const val = Math.max(0, Number(e.target.value));
-                        const nextTotal = Number(form.mcq_count || 0) + val + Number(form.coding_count || 0);
-                        const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
-                        setForm({ ...form, output_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                      }}
-                      className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
-                    />
-                  </label>
-                  <label>Programming / Coding Count
-                    <input
-                      type="number"
-                      min={0}
-                      value={form.coding_count}
-                      onChange={(e) => {
-                        const val = Math.max(0, Number(e.target.value));
-                        const nextTotal = Number(form.mcq_count || 0) + Number(form.output_count || 0) + val;
-                        const d = distributeDifficultyCounts(nextTotal, form.easy_pct, form.medium_pct, form.hard_pct);
-                        setForm({ ...form, coding_count: val, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                      }}
-                      className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5"
-                    />
-                  </label>
-                </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                            <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 p-2">
+                              <div className="text-slate-500">Active Total</div>
+                              <div className="text-sm font-bold">{activeStudentsAll.length}</div>
+                            </div>
+                            <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 p-2">
+                              <div className="text-slate-500">Assigned</div>
+                              <div className="text-sm font-bold text-indigo-600">{assignedEffectiveIds.length}</div>
+                            </div>
+                            <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 p-2">
+                              <div className="text-slate-500">Excluded</div>
+                              <div className="text-sm font-bold text-rose-600">{excludedSet.size}</div>
+                            </div>
+                            <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 p-2">
+                              <div className="text-slate-500">Camera ON</div>
+                              <div className="text-sm font-bold text-emerald-600">
+                                {form.require_camera_proctoring ? proctoringSet.size : 0}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 p-2">
+                              <div className="text-slate-500">Camera OFF</div>
+                              <div className="text-sm font-bold text-amber-600">
+                                {form.require_camera_proctoring
+                                  ? Math.max(0, assignedEffectiveIds.length - proctoringSet.size)
+                                  : assignedEffectiveIds.length}
+                              </div>
+                            </div>
+                          </div>
 
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-                  <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
-                    <span className="font-semibold">Difficulty Percentages &amp; Quotas (Easy + Medium + Hard = {difficultySum})</span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const d = distributeDifficultyCounts(totalQuestionCount, 100, 0, 0);
-                          setForm({ ...form, easy_pct: 100, medium_pct: 0, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'easy' });
-                        }}
-                        className="rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-100"
-                      >
-                        Beginner (100% Easy)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const d = distributeDifficultyCounts(totalQuestionCount, 70, 30, 0);
-                          setForm({ ...form, easy_pct: 70, medium_pct: 30, hard_pct: 0, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'mixed' });
-                        }}
-                        className="rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-indigo-100"
-                      >
-                        First-Time Standard (70/30/0)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const d = distributeDifficultyCounts(totalQuestionCount, 20, 50, 30);
-                          setForm({ ...form, easy_pct: 20, medium_pct: 50, hard_pct: 30, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard, difficulty: 'mixed' });
-                        }}
-                        className="rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-200"
-                      >
-                        Balanced (20/50/30)
-                      </button>
-                      {difficultySum > 0 && difficultySum !== totalQuestionCount && (
-                        <span className="text-rose-600 font-semibold">Must equal {totalQuestionCount}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-3 gap-3 text-xs">
-                    <label>Easy %
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={form.easy_pct}
-                        onChange={(e) => {
-                          const p = Math.max(0, Math.min(100, Number(e.target.value)));
-                          const d = distributeDifficultyCounts(totalQuestionCount, p, form.medium_pct, form.hard_pct);
-                          setForm({ ...form, easy_pct: p, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                        }}
-                        className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1"
-                      />
-                    </label>
-                    <label>Medium %
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={form.medium_pct}
-                        onChange={(e) => {
-                          const p = Math.max(0, Math.min(100, Number(e.target.value)));
-                          const d = distributeDifficultyCounts(totalQuestionCount, form.easy_pct, p, form.hard_pct);
-                          setForm({ ...form, medium_pct: p, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                        }}
-                        className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1"
-                      />
-                    </label>
-                    <label>Hard %
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={form.hard_pct}
-                        onChange={(e) => {
-                          const p = Math.max(0, Math.min(100, Number(e.target.value)));
-                          const d = distributeDifficultyCounts(totalQuestionCount, form.easy_pct, form.medium_pct, p);
-                          setForm({ ...form, hard_pct: p, easy_count: d.easy, medium_count: d.medium, hard_count: d.hard });
-                        }}
-                        className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1"
-                      />
-                    </label>
-                  </div>
-                  <div className="grid grid-cols-3 gap-3 text-xs">
-                    <label>Easy Count
-                      <input type="number" min={0} value={form.easy_count} onChange={(e) => setForm({ ...form, easy_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
-                    </label>
-                    <label>Medium Count
-                      <input type="number" min={0} value={form.medium_count} onChange={(e) => setForm({ ...form, medium_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
-                    </label>
-                    <label>Hard Count
-                      <input type="number" min={0} value={form.hard_count} onChange={(e) => setForm({ ...form, hard_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 py-1.5" />
-                    </label>
-                  </div>
-                </div>
-              </div>
+                          <div>
+                            <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                              Select Batch(es)
+                            </label>
+                            <div className="flex flex-wrap gap-2">
+                              {batches.map((b) => {
+                                const checked = form.batch_ids.includes(b.id);
+                                return (
+                                  <label
+                                    key={b.id}
+                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
+                                      checked
+                                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                                        : 'border-slate-200 bg-white text-slate-700'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => toggleBatchSelection(b.id, e.target.checked)}
+                                    />
+                                    <span>{b.name} ({b.student_count})</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <label>Proctoring Warning Threshold
-                  <input type="number" min={1} max={50} value={form.warning_threshold} onChange={(e) => setForm({ ...form, warning_threshold: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2" />
-                </label>
-                <label>Max Exam Token Budget
-                  <input
-                    type="number"
-                    min={5000}
-                    placeholder="Default 200,000"
-                    value={form.max_tokens_budget}
-                    onChange={(e) => setForm({ ...form, max_tokens_budget: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2"
-                  />
-                </label>
-                <label>Max Tokens / Student
-                  <input
-                    type="number"
-                    min={1000}
-                    max={100000}
-                    value={form.max_tokens_per_student}
-                    onChange={(e) => setForm({ ...form, max_tokens_per_student: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2"
-                  />
-                </label>
-              </div>
+                          {!form.assign_all && (
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="text-[11px] font-semibold text-slate-600">
+                                  Individual Assignment ({form.student_ids.length} selected)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={studentSearch}
+                                  onChange={(e) => setStudentSearch(e.target.value)}
+                                  placeholder="Search students..."
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs w-52"
+                                />
+                              </div>
+                              <div className="rounded-xl border border-slate-200 bg-white p-2 max-h-32 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1 text-xs">
+                                {activeStudentsAll
+                                  .filter((st) => {
+                                    const q = studentSearch.trim().toLowerCase();
+                                    return !q || st.full_name.toLowerCase().includes(q) || st.student_code.toLowerCase().includes(q);
+                                  })
+                                  .map((st) => (
+                                    <label key={st.id} className="flex items-center gap-2 cursor-pointer px-1.5 py-1 rounded hover:bg-slate-50">
+                                      <input
+                                        type="checkbox"
+                                        checked={form.student_ids.includes(st.id) && !excludedSet.has(st.id)}
+                                        onChange={(e) => {
+                                          setForm((f) => ({
+                                            ...f,
+                                            excluded_student_ids: e.target.checked
+                                              ? f.excluded_student_ids.filter((id) => id !== st.id)
+                                              : f.excluded_student_ids,
+                                            student_ids: e.target.checked
+                                              ? Array.from(new Set([...f.student_ids, st.id]))
+                                              : f.student_ids.filter((id) => id !== st.id),
+                                          }));
+                                        }}
+                                      />
+                                      <span className="truncate">{st.full_name} ({st.student_code})</span>
+                                    </label>
+                                  ))}
+                              </div>
+                            </div>
+                          )}
 
-              <div>
-                <label className="text-xs font-semibold">Exam Instructions</label>
-                <textarea rows={2} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 py-2 text-xs" />
-              </div>
+                          {/* Per-Student Camera Proctoring Control */}
+                          {assignedEffectiveList.length > 0 && (
+                            <div className="rounded-xl border border-indigo-200 bg-white dark:bg-slate-900 p-3 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <h4 className="text-xs font-bold text-slate-800 dark:text-white flex items-center gap-1.5">
+                                    <Camera className="w-3.5 h-3.5 text-indigo-600" />
+                                    Individual Student Camera Proctoring Settings
+                                  </h4>
+                                  <p className="text-[11px] text-slate-500">
+                                    Only students checked below will receive camera permission requests or face monitoring.
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setForm((f) => ({ ...f, require_camera_proctoring: true, proctoring_student_ids: assignedEffectiveIds }))
+                                    }
+                                    className="rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 font-semibold"
+                                  >
+                                    Select All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setForm((f) => ({ ...f, proctoring_student_ids: [] }))}
+                                    className="rounded-lg bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 font-semibold"
+                                  >
+                                    Select None
+                                  </button>
+                                  <input
+                                    type="text"
+                                    value={proctorSearch}
+                                    onChange={(e) => setProctorSearch(e.target.value)}
+                                    placeholder="Filter assigned..."
+                                    className="rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] w-36"
+                                  />
+                                </div>
+                              </div>
 
-              <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 space-y-2.5">
-                <div className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                  Exam Delivery &amp; AI Proctoring Controls
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.randomize_questions} onChange={(e) => setForm({ ...form, randomize_questions: e.target.checked })} /> Randomize Questions</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.randomize_options} onChange={(e) => setForm({ ...form, randomize_options: e.target.checked })} /> Randomize Options</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.allow_navigation} onChange={(e) => setForm({ ...form, allow_navigation: e.target.checked })} /> Free Navigation</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.results_released} onChange={(e) => setForm({ ...form, results_released: e.target.checked })} /> Release Results</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.require_camera_proctoring} onChange={(e) => setForm({ ...form, require_camera_proctoring: e.target.checked })} /> Camera AI Proctoring</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.require_fullscreen} onChange={(e) => setForm({ ...form, require_fullscreen: e.target.checked })} /> Require Fullscreen</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.monitor_tab_switch} onChange={(e) => setForm({ ...form, monitor_tab_switch: e.target.checked })} /> Tab Switch Monitor</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.detect_multiple_faces} onChange={(e) => setForm({ ...form, detect_multiple_faces: e.target.checked })} /> Multiple Faces Alert</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.detect_no_face} onChange={(e) => setForm({ ...form, detect_no_face: e.target.checked })} /> No-Face Absence Alert</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.require_microphone} onChange={(e) => setForm({ ...form, require_microphone: e.target.checked })} /> Require Microphone</label>
-                  <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.capture_evidence} onChange={(e) => setForm({ ...form, capture_evidence: e.target.checked })} /> Capture Evidence</label>
-                </div>
-                {form.monitor_tab_switch && (
-                  <div className="pt-1 text-xs flex flex-wrap items-center gap-2">
-                    <label className="font-medium">Max Tab Switches (1st = Final Warning, Nth = Auto-End):</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={form.max_tab_switches}
-                      onChange={(e) => setForm({ ...form, max_tab_switches: Math.max(1, Number(e.target.value) || 2) })}
-                      className="w-20 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 py-1"
-                    />
+                              <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                                {assignedEffectiveList
+                                  .filter((st) => {
+                                    const q = proctorSearch.trim().toLowerCase();
+                                    return !q || st.full_name.toLowerCase().includes(q) || st.student_code.toLowerCase().includes(q);
+                                  })
+                                  .map((st) => {
+                                    const camOn = form.require_camera_proctoring && proctoringSet.has(st.id);
+                                    return (
+                                      <div key={st.id} className="py-1.5 flex items-center justify-between gap-2">
+                                        <span className="truncate font-medium">
+                                          {st.full_name} <span className="font-mono text-slate-400">({st.student_code})</span>
+                                        </span>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const currentBase =
+                                                form.proctoring_student_ids !== null
+                                                  ? form.proctoring_student_ids
+                                                  : form.require_camera_proctoring
+                                                  ? assignedEffectiveIds
+                                                  : [];
+                                              const nextIds = camOn
+                                                ? currentBase.filter((id) => id !== st.id)
+                                                : Array.from(new Set([...currentBase, st.id]));
+                                              setForm((f) => ({
+                                                ...f,
+                                                require_camera_proctoring: nextIds.length > 0 ? true : f.require_camera_proctoring,
+                                                proctoring_student_ids: nextIds,
+                                              }));
+                                            }}
+                                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                                              camOn
+                                                ? 'bg-emerald-100 text-emerald-700'
+                                                : 'bg-slate-200 text-slate-600'
+                                            }`}
+                                          >
+                                            {camOn ? <Camera className="w-3 h-3" /> : <VideoOff className="w-3 h-3" />}
+                                            {camOn ? 'Camera ON' : 'Camera OFF'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setForm((f) => ({
+                                                ...f,
+                                                excluded_student_ids: Array.from(new Set([...f.excluded_student_ids, st.id])),
+                                                student_ids: f.student_ids.filter((id) => id !== st.id),
+                                              }))
+                                            }
+                                            className="text-[11px] text-rose-600 hover:underline"
+                                          >
+                                            Exclude
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* STEP 5: Configurable Exam Security & Integrity Settings */}
+                    {wizardStep === 5 && (
+                      <div className="space-y-4">
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-4 space-y-3">
+                          <div className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+                            Exam Delivery &amp; Proctoring Controls
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.require_camera_proctoring} onChange={(e) => setForm({ ...form, require_camera_proctoring: e.target.checked })} /> Master Camera AI Proctoring</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.require_fullscreen} onChange={(e) => setForm({ ...form, require_fullscreen: e.target.checked })} /> Fullscreen Enforcement</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.monitor_tab_switch} onChange={(e) => setForm({ ...form, monitor_tab_switch: e.target.checked })} /> Tab Switch Detection</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.proctor_browser_visibility} onChange={(e) => setForm({ ...form, proctor_browser_visibility: e.target.checked })} /> Browser Visibility Detection</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.proctor_copy_paste_restrict} onChange={(e) => setForm({ ...form, proctor_copy_paste_restrict: e.target.checked })} /> Copy/Paste Restriction</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.detect_multiple_faces} onChange={(e) => setForm({ ...form, detect_multiple_faces: e.target.checked })} /> Multiple-Face Detection</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.detect_no_face} onChange={(e) => setForm({ ...form, detect_no_face: e.target.checked })} /> Face Presence / No-Face Alert</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.proctor_camera_disconnect_alert} onChange={(e) => setForm({ ...form, proctor_camera_disconnect_alert: e.target.checked })} /> Camera Disconnection Alert</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.proctor_auto_submit_timer} onChange={(e) => setForm({ ...form, proctor_auto_submit_timer: e.target.checked })} /> Auto-Submit on Timer Expiry</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.randomize_questions} onChange={(e) => setForm({ ...form, randomize_questions: e.target.checked })} /> Randomize Questions</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.randomize_options} onChange={(e) => setForm({ ...form, randomize_options: e.target.checked })} /> Randomize Options</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.allow_navigation} onChange={(e) => setForm({ ...form, allow_navigation: e.target.checked })} /> Free Navigation</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.results_released} onChange={(e) => setForm({ ...form, results_released: e.target.checked })} /> Auto-Release Results</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.require_microphone} onChange={(e) => setForm({ ...form, require_microphone: e.target.checked })} /> Require Microphone</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={form.capture_evidence} onChange={(e) => setForm({ ...form, capture_evidence: e.target.checked })} /> Capture Evidence</label>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                            <label>Warning Threshold
+                              <input type="number" min={1} max={50} value={form.warning_threshold} onChange={(e) => setForm({ ...form, warning_threshold: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2" />
+                            </label>
+                            <label>Max Tab Switches (1st = Final Warning)
+                              <input type="number" min={1} max={10} value={form.max_tab_switches} onChange={(e) => setForm({ ...form, max_tab_switches: Math.max(1, Number(e.target.value) || 2) })} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2" />
+                            </label>
+                            <label>Evidence Retention (Days)
+                              <input type="number" min={1} max={365} value={form.evidence_retention_days} onChange={(e) => setForm({ ...form, evidence_retention_days: Number(e.target.value) })} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2" />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* STEP 6: Confirm Summary */}
+                    {wizardStep === 6 && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 p-4 space-y-3 text-xs">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">Review Examination Summary</h3>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div><strong>Title:</strong> {form.title || '(Untitled Exam)'}</div>
+                          <div><strong>Language:</strong> <span className="uppercase font-semibold">{form.coding_language}</span></div>
+                          <div><strong>IST Schedule:</strong> {form.exam_date} ({form.start_time}–{form.end_time}) • {form.duration_minutes} mins</div>
+                          <div><strong>Marks:</strong> {form.total_marks} Total • {form.passing_percentage}% Pass</div>
+                          <div className="sm:col-span-2">
+                            <strong>Taught Topics ({checkedTopics.length}):</strong> {checkedTopics.join(', ') || 'None selected'}
+                          </div>
+                          <div>
+                            <strong>Questions:</strong> MCQ {form.mcq_count} • Output {form.output_count} • Coding {form.coding_count}
+                          </div>
+                          <div>
+                            <strong>Students:</strong> {assignedEffectiveIds.length} assigned ({form.require_camera_proctoring ? proctoringSet.size : 0} camera ON, {form.require_camera_proctoring ? Math.max(0, assignedEffectiveIds.length - proctoringSet.size) : assignedEffectiveIds.length} camera OFF)
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-slate-500 pt-1">
+                          Click <strong>Save as Draft</strong> to save now, or <strong>Save &amp; Generate Papers</strong> to immediately run AI Question Bank pre-generation and preview questions before publishing.
+                        </p>
+                      </div>
+                    )}
                   </div>
-                )}
-                {form.capture_evidence && (
-                  <div className="pt-1 text-xs flex items-center gap-2">
-                    <label className="font-medium">Evidence Retention (Days):</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={365}
-                      value={form.evidence_retention_days}
-                      onChange={(e) => setForm({ ...form, evidence_retention_days: Number(e.target.value) })}
-                      className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 py-1"
-                    />
-                  </div>
-                )}
-              </div>
+                );
+              })()}
       </Modal>
 
       {/* 7-Section Comprehensive Exam Workspace Modal */}
@@ -1604,10 +1983,7 @@ export const AdminExamsPage: React.FC = () => {
         }
         subtitle={
           viewExam
-            ? `${viewExam.course_name} • ${viewExam.exam_date} (${viewExam.start_time.slice(0, 5)}–${viewExam.end_time.slice(0, 5)} IST) • Latest Start: ${
-                viewExam.latest_start_time?.slice(0, 5) ||
-                formatMinutesHHMM(parseTimeMinutes(viewExam.end_time.slice(0, 5)) - viewExam.duration_minutes)
-              } IST`
+            ? `${viewExam.course_name} • ${viewExam.exam_date} (${viewExam.start_time.slice(0, 5)}–${viewExam.end_time.slice(0, 5)} IST) • Hard Close: ${viewExam.end_time.slice(0, 5)} IST`
             : undefined
         }
         headerExtra={
@@ -1680,7 +2056,7 @@ export const AdminExamsPage: React.FC = () => {
                   <div><strong>Status:</strong> <span className="capitalize">{viewExam.status}</span></div>
                   <div><strong>Timezone:</strong> Asia/Kolkata (IST)</div>
                   <div><strong>Availability Window:</strong> {viewExam.exam_date} ({viewExam.start_time.slice(0, 5)} - {viewExam.end_time.slice(0, 5)})</div>
-                  <div><strong>Latest Start Time:</strong> {viewExam.latest_start_time?.slice(0, 5) || formatMinutesHHMM(parseTimeMinutes(viewExam.end_time.slice(0, 5)) - viewExam.duration_minutes)} IST</div>
+                  <div><strong>Hard Window Close:</strong> {viewExam.end_time.slice(0, 5)} IST (auto-ends even for late logins; full duration requires starting by {viewExam.latest_start_time?.slice(0, 5) || formatMinutesHHMM(parseTimeMinutes(viewExam.end_time.slice(0, 5)) - viewExam.duration_minutes)} IST)</div>
                   <div><strong>Duration:</strong> {viewExam.duration_minutes} mins</div>
                   <div><strong>Total Marks:</strong> {viewExam.total_marks} (Pass {viewExam.passing_marks})</div>
                   <div><strong>Difficulty:</strong> E:{viewExam.easy_count} / M:{viewExam.medium_count} / H:{viewExam.hard_count}</div>
@@ -1699,60 +2075,100 @@ export const AdminExamsPage: React.FC = () => {
               </div>
             )}
 
-            {/* Section 2: Assigned Students */}
+            {/* Section 2: Assigned Students & Per-Student Camera Proctoring */}
             {activeTab === 'students' && (
               <div className="space-y-3">
                 {!assignmentsData ? (
                   <p className="text-xs text-slate-400">Loading assigned students...</p>
                 ) : (
-                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                    <table className="w-full text-xs">
-                      <thead className="bg-slate-50 dark:bg-slate-800 text-left">
-                        <tr>
-                          <th className="p-2.5">Student</th>
-                          <th className="p-2.5">Code Status</th>
-                          <th className="p-2.5">Prepared Paper</th>
-                          <th className="p-2.5">Attempt Status</th>
-                          <th className="p-2.5">Warnings</th>
-                          <th className="p-2.5 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {(assignmentsData.allocations || []).map((row: any) => (
-                          <tr key={row.student_id}>
-                            <td className="p-2.5 font-medium">{row.student_name} ({row.student_code})</td>
-                            <td className="p-2.5">
-                              {row.access_code_used
-                                ? 'Used'
-                                : row.access_code_issued && row.access_code_active === false
-                                ? 'Revoked'
-                                : row.access_code_issued
-                                ? 'Issued'
-                                : 'Not Issued'}
-                            </td>
-                            <td className="p-2.5">
-                              {row.questions_generated > 0 ? `${row.questions_generated} Qs Ready` : 'Pending Pre-Gen'}
-                            </td>
-                            <td className="p-2.5 capitalize">{String(row.attempt_status || 'not_started').replace('_', ' ')}</td>
-                            <td className="p-2.5">{row.warning_count}</td>
-                            <td className="p-2.5 text-right space-x-2">
-                              {!row.access_code_used && row.access_code_issued && row.access_code_active !== false && (
-                                <button onClick={() => revokeStudentCode(viewExam, row.student_id)} className="text-rose-600 font-semibold hover:underline">Revoke</button>
-                              )}
-                              {!row.access_code_used && (
-                                <button onClick={() => requestRegenerateStudentCode(viewExam, row.student_id, row.student_name)} className="text-indigo-600 font-semibold hover:underline">Regenerate Code</button>
-                              )}
-                            </td>
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
+                      <div className="flex flex-wrap gap-3">
+                        <span><strong>Assigned:</strong> {assignmentsData.summary?.assigned_count ?? assignmentsData.total_assigned ?? 0}</span>
+                        <span className="text-emerald-700"><strong>Camera ON:</strong> {assignmentsData.summary?.camera_enabled_count ?? 0}</span>
+                        <span className="text-amber-700"><strong>Camera OFF:</strong> {assignmentsData.summary?.camera_disabled_count ?? 0}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleBulkStudentCamera(true)}
+                          className="rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 font-semibold hover:bg-emerald-100"
+                        >
+                          Enable All Cameras
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleBulkStudentCamera(false)}
+                          className="rounded-lg bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-1 font-semibold hover:bg-amber-100"
+                        >
+                          Disable All Cameras
+                        </button>
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 dark:bg-slate-800 text-left">
+                          <tr>
+                            <th className="p-2.5">Student</th>
+                            <th className="p-2.5">Camera Proctoring</th>
+                            <th className="p-2.5">Code Status</th>
+                            <th className="p-2.5">Prepared Paper</th>
+                            <th className="p-2.5">Attempt Status</th>
+                            <th className="p-2.5">Warnings</th>
+                            <th className="p-2.5 text-right">Actions</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {(assignmentsData.allocations || []).map((row: any) => (
+                            <tr key={row.student_id}>
+                              <td className="p-2.5 font-medium">{row.student_name} ({row.student_code})</td>
+                              <td className="p-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleStudentCamera(row.student_id, !row.camera_proctoring_enabled)}
+                                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold ${
+                                    row.camera_proctoring_enabled
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : 'bg-slate-200 text-slate-600'
+                                  }`}
+                                >
+                                  {row.camera_proctoring_enabled ? <Camera className="w-3 h-3" /> : <VideoOff className="w-3 h-3" />}
+                                  {row.camera_proctoring_enabled ? 'Proctored' : 'Camera OFF'}
+                                </button>
+                              </td>
+                              <td className="p-2.5">
+                                {row.access_code_used
+                                  ? 'Used'
+                                  : row.access_code_issued && row.access_code_active === false
+                                  ? 'Revoked'
+                                  : row.access_code_issued
+                                  ? 'Issued'
+                                  : 'Not Issued'}
+                              </td>
+                              <td className="p-2.5">
+                                {row.questions_generated > 0 ? `${row.questions_generated} Qs Ready` : 'Pending Pre-Gen'}
+                              </td>
+                              <td className="p-2.5 capitalize">{String(row.attempt_status || 'not_started').replace('_', ' ')}</td>
+                              <td className="p-2.5">{row.warning_count}</td>
+                              <td className="p-2.5 text-right space-x-2">
+                                {!row.access_code_used && row.access_code_issued && row.access_code_active !== false && (
+                                  <button onClick={() => revokeStudentCode(viewExam, row.student_id)} className="text-rose-600 font-semibold hover:underline">Revoke</button>
+                                )}
+                                {!row.access_code_used && (
+                                  <button onClick={() => requestRegenerateStudentCode(viewExam, row.student_id, row.student_name)} className="text-indigo-600 font-semibold hover:underline">Regenerate Code</button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
             )}
 
-            {/* Section 3: Question Bank Preview & Regenerate Question */}
+            {/* Section 3: Question Bank Preview, Edit, Reorder & Regenerate */}
             {activeTab === 'bank' && (
               <div className="space-y-3">
                 <div className="flex justify-between items-center text-xs">
@@ -1776,21 +2192,59 @@ export const AdminExamsPage: React.FC = () => {
                     {questionBank.map((q: any, idx: number) => (
                       <div key={q.id} className="rounded-xl border border-slate-200 dark:border-slate-700 p-4 text-xs space-y-2">
                         <div className="flex flex-wrap justify-between items-center gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-bold">Q{idx + 1}</span>
                             <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold uppercase">{q.question_type}</span>
                             <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 capitalize">{q.difficulty}</span>
+                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                              Curriculum Validated
+                            </span>
                             <span className="text-slate-500">{q.topic} • {q.marks} marks • Used in {q.paper_usage_count} paper(s)</span>
                           </div>
-                          <button
-                            type="button"
-                            disabled={regeneratingQId === q.id}
-                            onClick={() => handleRegenerateBankQuestion(q.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 text-indigo-600 hover:bg-indigo-50 px-2.5 py-1 font-semibold disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3 h-3 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
-                            {regeneratingQId === q.id ? 'Regenerating...' : 'Regenerate Question'}
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveBankQuestion(idx, -1)}
+                              className="p-1 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-30"
+                              title="Move Up"
+                            >
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === questionBank.length - 1}
+                              onClick={() => handleMoveBankQuestion(idx, 1)}
+                              className="p-1 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-30"
+                              title="Move Down"
+                            >
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingBankQ({ ...q })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 hover:bg-slate-50 px-2 py-1 font-semibold"
+                            >
+                              <Edit3 className="w-3 h-3" /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={regeneratingQId === q.id}
+                              onClick={() => handleRegenerateBankQuestion(q.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 text-indigo-600 hover:bg-indigo-50 px-2.5 py-1 font-semibold disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
+                              {regeneratingQId === q.id ? 'Regenerating...' : 'Regenerate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBankQuestion(q.id)}
+                              className="p-1 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50"
+                              title="Delete Question"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                         <p className="font-medium text-slate-900 dark:text-white whitespace-pre-wrap">{q.question_text}</p>
                         {q.code_snippet && (
@@ -2386,40 +2840,198 @@ export const AdminExamsPage: React.FC = () => {
           </button>
         }
       >
-        {monitoringData && (
-          monitoringData.attempts.length === 0 ? (
-            <p className="text-xs text-slate-400 py-6 text-center">No active or completed attempts recorded yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {monitoringData.attempts.map((att: any) => (
-                <div key={att.attempt_id} className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 text-xs space-y-2">
-                  <div className="flex flex-wrap justify-between items-center gap-2">
-                    <div>
-                      <span className="font-bold">{att.student_name} ({att.student_code})</span>
-                      <span className="ml-2 text-slate-400 capitalize">[{att.status.replace('_', ' ')}]</span>
-                    </div>
-                    <span className={`px-2 py-0.5 rounded-full font-semibold ${att.flagged ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                      Warnings: {att.warning_count} / {att.warning_threshold} {att.flagged ? '(FLAGGED)' : ''}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-2 text-[11px]">
-                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Camera: <strong>{att.camera_status || 'pending'}</strong></span>
-                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Face: <strong>{att.face_status || 'pending'}</strong></span>
-                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Lighting: <strong>{att.lighting_status || 'pending'}</strong></span>
-                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Fullscreen: <strong>{att.fullscreen_active === false ? 'Exited' : 'Active'}</strong></span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {att.events.map((ev: any, idx: number) => (
-                      <span key={idx} className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px]">
-                        {ev.event_type} ({new Date(ev.occurred_at).toLocaleTimeString()})
-                      </span>
-                    ))}
-                    {att.events.length === 0 && <span className="text-slate-400">Clean session (no warnings).</span>}
-                  </div>
+        {monitoringData && (() => {
+          const sum = monitoringData.summary || {};
+          const studentList: any[] = monitoringData.students || [];
+          const attemptMap = new Map((monitoringData.attempts || []).map((a: any) => [a.student_id, a]));
+          const filteredStudents = studentList.filter((s) => {
+            if (monitorFilter === 'all') return true;
+            if (monitorFilter === 'proctored') return s.camera_proctoring_enabled;
+            if (monitorFilter === 'non_proctored') return !s.camera_proctoring_enabled;
+            return s.dashboard_status === monitorFilter;
+          });
+          return (
+            <div className="space-y-4">
+              {/* Summary Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs">
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800 p-2.5"><div className="text-slate-500">Assigned</div><div className="text-base font-bold">{sum.total_assigned ?? studentList.length}</div></div>
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 p-2.5"><div className="text-emerald-700">Proctored</div><div className="text-base font-bold text-emerald-700">{sum.proctored_count ?? 0}</div></div>
+                <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-2.5"><div className="text-slate-600">Non-Proctored</div><div className="text-base font-bold">{sum.non_proctored_count ?? 0}</div></div>
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 p-2.5"><div className="text-amber-700">Pending Cam</div><div className="text-base font-bold text-amber-700">{sum.pending_permission_count ?? 0}</div></div>
+                <div className="rounded-xl bg-indigo-50 dark:bg-indigo-950/40 p-2.5"><div className="text-indigo-700">Active</div><div className="text-base font-bold text-indigo-700">{sum.active_count ?? 0}</div></div>
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 p-2.5"><div className="text-emerald-700">Completed</div><div className="text-base font-bold">{sum.completed_count ?? 0}</div></div>
+                <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 p-2.5"><div className="text-rose-700">Alerts Review</div><div className="text-base font-bold text-rose-700">{sum.alert_count ?? 0}</div></div>
+              </div>
+
+              {/* Filter Tabs */}
+              <div className="flex flex-wrap gap-1.5 text-xs">
+                {[
+                  { id: 'all', label: 'All Students' },
+                  { id: 'proctored', label: 'Proctored' },
+                  { id: 'non_proctored', label: 'Non-Proctored' },
+                  { id: 'pending_permission', label: 'Pending Permission' },
+                  { id: 'active', label: 'Active' },
+                  { id: 'completed', label: 'Completed' },
+                  { id: 'alert_for_review', label: 'Alerts for Review' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setMonitorFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-lg font-semibold ${
+                      monitorFilter === f.id ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredStudents.length === 0 ? (
+                <p className="text-xs text-slate-400 py-6 text-center">No students match this monitoring filter.</p>
+              ) : (
+                <div className="space-y-3">
+                  {filteredStudents.map((st: any) => {
+                    const att = attemptMap.get(st.student_id) as any;
+                    return (
+                      <div key={st.student_id} className="rounded-xl border border-slate-200 dark:border-slate-700 p-3.5 text-xs space-y-2">
+                        <div className="flex flex-wrap justify-between items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold">{st.student_name} ({st.student_code})</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-bold text-[10px] uppercase ${
+                                st.camera_proctoring_enabled
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {st.camera_proctoring_enabled ? 'Proctored' : 'Non-Proctored'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[10px] uppercase">
+                              {String(st.dashboard_status || '').replace(/_/g, ' ')}
+                            </span>
+                          </div>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${st.flagged ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                            Warnings: {st.warning_count} / {monitoringData.warning_threshold} {st.flagged ? '(ALERT FOR REVIEW)' : ''}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 text-[11px]">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Camera: <strong>{st.camera_status}</strong></span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Face: <strong>{st.face_status}</strong></span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">Tab Switches: <strong>{st.tab_switch_count ?? 0}</strong></span>
+                          {att && (
+                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                              Fullscreen: <strong>{att.fullscreen_active === false ? 'Exited' : 'Active'}</strong>
+                            </span>
+                          )}
+                        </div>
+
+                        {att && att.events && att.events.length > 0 ? (
+                          <div className="space-y-1.5 pt-1">
+                            {att.events.map((ev: any, idx: number) => (
+                              <div key={ev.id || idx} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 text-[11px]">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold">{ev.event_type}</span>
+                                  <span className="text-slate-400">{new Date(ev.occurred_at).toLocaleTimeString()}</span>
+                                  {typeof ev.confidence_score === 'number' && (
+                                    <span className="font-mono text-slate-500">Conf {(ev.confidence_score * 100).toFixed(0)}%</span>
+                                  )}
+                                  {ev.review_status && ev.review_status !== 'pending' && (
+                                    <span className={`px-1.5 py-0.5 rounded font-bold uppercase text-[10px] ${
+                                      ev.review_status === 'confirmed' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                                    }`}>
+                                      {ev.review_status}
+                                    </span>
+                                  )}
+                                </div>
+                                {ev.id && ev.review_status === 'pending' && (
+                                  <div className="flex gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReviewMonitoringEvent(ev.id, 'confirmed')}
+                                      className="px-2 py-0.5 rounded bg-rose-600 text-white font-semibold hover:bg-rose-700"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReviewMonitoringEvent(ev.id, 'dismissed')}
+                                      className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100"
+                                    >
+                                      Dismiss
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-slate-400">Clean session (no alerts).</div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}
+              )}
             </div>
-          )
+          );
+        })()}
+      </Modal>
+
+      {/* Edit Exam Question Bank Modal */}
+      <Modal
+        open={Boolean(editingBankQ)}
+        onClose={() => setEditingBankQ(null)}
+        size="2xl"
+        title="Edit Exam Question"
+        onSubmit={handleSaveEditedBankQuestion}
+        busy={savingBankQ}
+        footer={
+          <>
+            <button type="button" onClick={() => setEditingBankQ(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">Cancel</button>
+            <button type="submit" disabled={savingBankQ} className="rounded-xl bg-indigo-600 text-white px-4 py-2 text-xs font-semibold disabled:opacity-50">
+              {savingBankQ ? 'Validating & Saving...' : 'Save Changes'}
+            </button>
+          </>
+        }
+      >
+        {editingBankQ && (
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="font-semibold block mb-1">Topic</label>
+                <input value={editingBankQ.topic || ''} onChange={(e) => setEditingBankQ({ ...editingBankQ, topic: e.target.value })} className="w-full rounded-xl border border-slate-200 px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Difficulty</label>
+                <select value={editingBankQ.difficulty || 'easy'} onChange={(e) => setEditingBankQ({ ...editingBankQ, difficulty: e.target.value })} className="w-full rounded-xl border border-slate-200 px-3 py-2">
+                  <option value="easy">Easy</option>
+                  <option value="medium">Medium</option>
+                  <option value="hard">Hard</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Marks</label>
+                <input type="number" step="0.5" min={0.5} value={editingBankQ.marks || 1} onChange={(e) => setEditingBankQ({ ...editingBankQ, marks: Number(e.target.value) })} className="w-full rounded-xl border border-slate-200 px-3 py-2" />
+              </div>
+            </div>
+            <div>
+              <label className="font-semibold block mb-1">Question Text</label>
+              <textarea rows={3} required value={editingBankQ.question_text || ''} onChange={(e) => setEditingBankQ({ ...editingBankQ, question_text: e.target.value })} className="w-full rounded-xl border border-slate-200 px-3 py-2" />
+            </div>
+            {editingBankQ.question_type !== 'coding' ? (
+              <div>
+                <label className="font-semibold block mb-1">Correct Answer</label>
+                <input value={editingBankQ.correct_answer || ''} onChange={(e) => setEditingBankQ({ ...editingBankQ, correct_answer: e.target.value })} className="w-full rounded-xl border border-slate-200 px-3 py-2" />
+              </div>
+            ) : (
+              <div>
+                <label className="font-semibold block mb-1">Reference Solution (Validated on Save)</label>
+                <textarea rows={5} value={editingBankQ.reference_solution || ''} onChange={(e) => setEditingBankQ({ ...editingBankQ, reference_solution: e.target.value })} className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono" />
+              </div>
+            )}
+          </div>
         )}
       </Modal>
 

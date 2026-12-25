@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import Editor from '@monaco-editor/react';
 import {
   AlertTriangle,
   Bookmark,
@@ -9,18 +8,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
-  Eraser,
   Lock,
   Maximize2,
-  Play,
-  RotateCcw,
   Send,
   ShieldAlert,
   ShieldCheck,
-  Terminal,
   VideoOff,
   XCircle,
 } from 'lucide-react';
+import { CodingWorkspace } from '../components/CodingWorkspace';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import { Modal } from '../components/Modal';
@@ -30,6 +26,7 @@ import { apiRequest } from '../services/api';
 import { ExamSessionData, StudentQuestionView } from '../types';
 import {
   analyzeVideoFrame,
+  CameraFramingTransform,
   captureEvidenceDataUrl,
   FaceStatus,
   LightingStatus,
@@ -121,6 +118,8 @@ export const StudentExamRoomPage: React.FC = () => {
 
   // Coding console state
   const [stdinInput, setStdinInput] = useState('');
+  const [examBottomTab, setExamBottomTab] = useState<'stdin' | 'output' | 'tests' | 'submission'>('stdin');
+  const [examBottomCollapsed, setExamBottomCollapsed] = useState(false);
   const [runningCode, setRunningCode] = useState(false);
   const [submittingCode, setSubmittingCode] = useState(false);
   const [execOutput, setExecOutput] = useState<{
@@ -152,6 +151,8 @@ export const StudentExamRoomPage: React.FC = () => {
   const [faceStatus, setFaceStatus] = useState<FaceStatus>('pending');
   const [lightingStatus, setLightingStatus] = useState<LightingStatus>('pending');
   const [cameraObstructed, setCameraObstructed] = useState(false);
+  const [cameraFraming, setCameraFraming] = useState<CameraFramingTransform | null>(null);
+  const [softBackdrop, setSoftBackdrop] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
   );
@@ -173,7 +174,9 @@ export const StudentExamRoomPage: React.FC = () => {
     obstructed: false,
   });
   const noFaceStreakRef = useRef<number>(0);
+  const multiFaceStreakRef = useRef<number>(0);
   const offCenterStreakRef = useRef<number>(0);
+  const lastConfidenceRef = useRef<number>(1.0);
   const noFaceStartRef = useRef<number | null>(null);
   const prolongedSentRef = useRef(false);
   const camInterruptionStartRef = useRef<number | null>(null);
@@ -230,6 +233,7 @@ export const StudentExamRoomPage: React.FC = () => {
       details: Record<string, any> = {},
       duration_seconds?: number,
       alertMeta?: { title: string; message: string; cooldownMs?: number; needsFullscreen?: boolean },
+      confidence_score?: number,
     ) => {
       if (!attemptId || submittedReceipt) return;
       const now = Date.now();
@@ -255,7 +259,12 @@ export const StudentExamRoomPage: React.FC = () => {
         }>(`/student/attempts/${attemptId}/monitoring`, {
           method: 'POST',
           headers: sessionHeaders(),
-          body: JSON.stringify({ event_type, details, duration_seconds }),
+          body: JSON.stringify({
+            event_type,
+            details,
+            duration_seconds,
+            confidence_score: confidence_score ?? lastConfidenceRef.current ?? 1.0,
+          }),
         });
         const nextCount = typeof res.warning_count === 'number' ? res.warning_count : warningCount;
         const nextThreshold = res.warning_threshold || session?.warning_threshold || 5;
@@ -427,11 +436,13 @@ export const StudentExamRoomPage: React.FC = () => {
               'camera_stopped',
               {},
               undefined,
-              {
-                title: 'Camera Stream Disconnected',
-                message: 'Your webcam feed was interrupted during an active exam. Reconnect your camera immediately.',
-                cooldownMs: 15000,
-              },
+              session?.proctor_camera_disconnect_alert !== false
+                ? {
+                    title: 'Camera Stream Disconnected',
+                    message: 'Your webcam feed was interrupted during an active exam. Reconnect your camera immediately.',
+                    cooldownMs: 15000,
+                  }
+                : undefined,
             );
           };
         }
@@ -468,6 +479,12 @@ export const StudentExamRoomPage: React.FC = () => {
       setFaceStatus(res.faceStatus);
       setLightingStatus(res.lightingStatus);
       setCameraObstructed(res.obstructed);
+      if (res.framingTransform) {
+        setCameraFraming(res.framingTransform);
+      }
+      if (typeof res.confidenceScore === 'number') {
+        lastConfidenceRef.current = res.confidenceScore;
+      }
 
       const prev = lastProctorRef.current;
       if (res.obstructed) {
@@ -480,35 +497,50 @@ export const StudentExamRoomPage: React.FC = () => {
             message: 'Your webcam appears covered or obstructed. Please uncover your camera lens immediately.',
             cooldownMs: 25000,
           },
+          res.confidenceScore,
         );
         maybeUploadEvidence('camera_obstructed');
       }
       if (res.sceneChanged) {
-        logMonitoringEvent('scene_change', { scene_delta: res.sceneDelta }, undefined, {
-          title: 'Camera Environment Changed',
-          message: 'A sudden change in camera view was detected and logged for review.',
-          cooldownMs: 30000,
-        });
+        logMonitoringEvent(
+          'scene_change',
+          { scene_delta: res.sceneDelta },
+          undefined,
+          {
+            title: 'Camera Environment Changed',
+            message: 'A sudden change in camera view was detected and logged for review.',
+            cooldownMs: 30000,
+          },
+          res.confidenceScore,
+        );
         maybeUploadEvidence('scene_change');
       }
       if (res.lightingStatus !== prev.lighting) {
         if (res.lightingStatus === 'dark') {
-          logMonitoringEvent('excessive_darkness', { luminance: res.meanLuminance }, undefined, {
-            title: 'Camera Feed Too Dark',
-            message: 'Room lighting is too dark for clear verification. Please increase lighting immediately.',
-            cooldownMs: 25000,
-          });
+          logMonitoringEvent(
+            'excessive_darkness',
+            { luminance: res.meanLuminance },
+            undefined,
+            {
+              title: 'Camera Feed Too Dark',
+              message: 'Room lighting is too dark for clear verification. Please increase lighting immediately.',
+              cooldownMs: 25000,
+            },
+            res.confidenceScore,
+          );
         } else if (res.lightingStatus === 'low_light') {
-          logMonitoringEvent('low_light', { luminance: res.meanLuminance });
+          logMonitoringEvent('low_light', { luminance: res.meanLuminance }, undefined, undefined, res.confidenceScore);
         } else if (res.lightingStatus === 'overexposed') {
-          logMonitoringEvent('overexposure', { luminance: res.meanLuminance });
+          logMonitoringEvent('overexposure', { luminance: res.meanLuminance }, undefined, undefined, res.confidenceScore);
         } else if (res.lightingStatus === 'ok' && prev.lighting !== 'pending') {
-          logMonitoringEvent('lighting_ok', { luminance: res.meanLuminance });
+          logMonitoringEvent('lighting_ok', { luminance: res.meanLuminance }, undefined, undefined, res.confidenceScore);
         }
       }
 
+      // Repeated-observation debouncing avoids false alarms on brief head turns or transient detection misses
       if (res.faceStatus === 'no_face' && detectNo) {
         noFaceStreakRef.current += 1;
+        multiFaceStreakRef.current = 0;
         offCenterStreakRef.current = 0;
         if (!noFaceStartRef.current) {
           noFaceStartRef.current = Date.now();
@@ -516,48 +548,77 @@ export const StudentExamRoomPage: React.FC = () => {
         } else if (!prolongedSentRef.current && Date.now() - noFaceStartRef.current >= 20000) {
           const dur = Math.round((Date.now() - noFaceStartRef.current) / 1000);
           prolongedSentRef.current = true;
-          logMonitoringEvent('prolonged_face_absence', { duration_seconds: dur }, dur, {
-            title: 'Prolonged Absence Detected',
-            message: 'Your face was absent from the camera frame for over 20 seconds. Stay centered in front of your webcam.',
-            cooldownMs: 30000,
-          });
+          logMonitoringEvent(
+            'prolonged_face_absence',
+            { duration_seconds: dur },
+            dur,
+            {
+              title: 'Prolonged Absence Detected',
+              message: 'Your face was absent from the camera frame for over 20 seconds. Stay centered in front of your webcam.',
+              cooldownMs: 30000,
+            },
+            res.confidenceScore,
+          );
           maybeUploadEvidence('prolonged_face_absence');
-        } else if (noFaceStreakRef.current === 2) {
-          logMonitoringEvent('face_missing', { detector: res.detectorMode }, undefined, {
-            title: 'Face Not Visible',
-            message: 'Your face is not clearly visible in the webcam frame. Please face your camera directly.',
-            cooldownMs: 25000,
-          });
+        } else if (noFaceStreakRef.current >= 3) {
+          logMonitoringEvent(
+            'face_missing',
+            { detector: res.detectorMode, streak: noFaceStreakRef.current },
+            undefined,
+            {
+              title: 'Face Not Visible',
+              message: 'Your face is not clearly visible in the webcam frame. Please face your camera directly.',
+              cooldownMs: 25000,
+            },
+            res.confidenceScore,
+          );
         }
       } else if (res.faceStatus === 'off_center' && detectNo) {
         noFaceStreakRef.current = 0;
+        multiFaceStreakRef.current = 0;
         offCenterStreakRef.current += 1;
-        if (offCenterStreakRef.current >= 2) {
-          logMonitoringEvent('face_off_center', { detector: res.detectorMode }, undefined, {
-            title: 'Face Position Off-Center',
-            message: 'Please remain centered inside the webcam frame and keep attention on the examination.',
-            cooldownMs: 30000,
-          });
+        if (offCenterStreakRef.current >= 3) {
+          logMonitoringEvent(
+            'face_off_center',
+            { detector: res.detectorMode, streak: offCenterStreakRef.current },
+            undefined,
+            {
+              title: 'Face Position Off-Center',
+              message: 'Please remain centered inside the webcam frame and keep attention on the examination.',
+              cooldownMs: 30000,
+            },
+            res.confidenceScore,
+          );
         }
       } else if (res.faceStatus === 'multiple_faces' && detectMulti) {
         noFaceStreakRef.current = 0;
         offCenterStreakRef.current = 0;
+        multiFaceStreakRef.current += 1;
         noFaceStartRef.current = null;
         prolongedSentRef.current = false;
-        logMonitoringEvent('multiple_faces', { face_count: res.faceCount }, undefined, {
-          title: 'Multiple Faces Detected',
-          message: 'Multiple people appear in your webcam view. Only the registered candidate may be present.',
-          cooldownMs: 20000,
-        });
-        maybeUploadEvidence('multiple_faces');
+        if (multiFaceStreakRef.current >= 2) {
+          logMonitoringEvent(
+            'multiple_faces',
+            { face_count: res.faceCount, streak: multiFaceStreakRef.current },
+            undefined,
+            {
+              title: 'Multiple Faces Detected',
+              message: 'Multiple people appear in your webcam view. Only the registered candidate may be present.',
+              cooldownMs: 20000,
+            },
+            res.confidenceScore,
+          );
+          maybeUploadEvidence('multiple_faces');
+        }
       } else if (res.faceStatus === 'single_face') {
         noFaceStreakRef.current = 0;
+        multiFaceStreakRef.current = 0;
         offCenterStreakRef.current = 0;
         if (prev.face === 'no_face' && noFaceStartRef.current) {
           const absentSec = Math.max(1, Math.round((Date.now() - noFaceStartRef.current) / 1000));
-          logMonitoringEvent('face_restored', { absent_seconds: absentSec }, absentSec);
+          logMonitoringEvent('face_restored', { absent_seconds: absentSec }, absentSec, undefined, res.confidenceScore);
         } else if (prev.face === 'pending') {
-          logMonitoringEvent('face_detected', { detector: res.detectorMode });
+          logMonitoringEvent('face_detected', { detector: res.detectorMode }, undefined, undefined, res.confidenceScore);
         }
         noFaceStartRef.current = null;
         prolongedSentRef.current = false;
@@ -588,7 +649,8 @@ export const StudentExamRoomPage: React.FC = () => {
   // Browser security & supported capture/focus deterrence listeners (honest browser capabilities only)
   useEffect(() => {
     if (!session || submittedReceipt) return;
-    const monitorTabs = session.monitor_tab_switch !== false;
+    const monitorTabs = session.monitor_tab_switch !== false || session.proctor_browser_visibility !== false;
+    const restrictCopyPaste = session.proctor_copy_paste_restrict !== false;
     const onVisibility = () => {
       if (!monitorTabs) return;
       if (document.hidden) {
@@ -631,6 +693,7 @@ export const StudentExamRoomPage: React.FC = () => {
       }
     };
     const onCopy = (e: ClipboardEvent) => {
+      if (!restrictCopyPaste) return;
       const target = e.target as HTMLElement | null;
       const inEditor = Boolean(target?.closest('.monaco-editor') || target?.tagName === 'TEXTAREA');
       if (!inEditor) {
@@ -643,6 +706,7 @@ export const StudentExamRoomPage: React.FC = () => {
       }
     };
     const onCut = (e: ClipboardEvent) => {
+      if (!restrictCopyPaste) return;
       const target = e.target as HTMLElement | null;
       const inEditor = Boolean(target?.closest('.monaco-editor') || target?.tagName === 'TEXTAREA');
       if (!inEditor) {
@@ -651,6 +715,7 @@ export const StudentExamRoomPage: React.FC = () => {
       logMonitoringEvent('cut_attempt', { inside_input: inEditor });
     };
     const onPaste = (e: ClipboardEvent) => {
+      if (!restrictCopyPaste) return;
       const target = e.target as HTMLElement | null;
       const inEditor = Boolean(target?.closest('.monaco-editor') || target?.tagName === 'TEXTAREA');
       if (!inEditor) {
@@ -819,7 +884,7 @@ export const StudentExamRoomPage: React.FC = () => {
       if (secs === 300) {
         showToast('5 minutes remaining! Please review and submit your answers.', 'info');
       }
-      if (secs === 0 && !autoSubmittedRef.current) {
+      if (secs === 0 && !autoSubmittedRef.current && session.proctor_auto_submit_timer !== false) {
         autoSubmittedRef.current = true;
         handleFinalSubmit(true);
       }
@@ -928,6 +993,8 @@ export const StudentExamRoomPage: React.FC = () => {
     setRunningCode(true);
     setExecOutput(null);
     setRunSampleEval(null);
+    setExamBottomCollapsed(false);
+    setExamBottomTab('output');
     try {
       const code = currentQ.submitted_code || '';
       await persistAnswer(currentQ, { submitted_code: code });
@@ -955,6 +1022,8 @@ export const StudentExamRoomPage: React.FC = () => {
     if (!attemptId || !currentQ) return;
     setSubmittingCode(true);
     setTestEvalSummary(null);
+    setExamBottomCollapsed(false);
+    setExamBottomTab('submission');
     try {
       const code = currentQ.submitted_code || '';
       await persistAnswer(currentQ, { submitted_code: code });
@@ -1101,60 +1170,6 @@ export const StudentExamRoomPage: React.FC = () => {
 
   const answeredCount = questions.filter(isQuestionAnswered).length;
   const threshold = session.warning_threshold || 5;
-
-  const renderSampleTestCards = (results: SampleTestCaseResult[]) => (
-    <div className="space-y-2">
-      {results.map((tr) => (
-        <div
-          key={tr.case_number}
-          className={`rounded-xl border p-3 text-xs space-y-2 ${
-            tr.passed
-              ? 'border-emerald-500/30 bg-emerald-950/25'
-              : 'border-rose-500/35 bg-rose-950/30'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-slate-200 flex items-center gap-1.5">
-              {tr.passed ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-              ) : (
-                <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
-              )}
-              Sample Test Case {tr.case_number} &ndash;{' '}
-              <span className={tr.passed ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                {tr.passed ? 'PASSED' : 'FAILED'}
-              </span>
-            </span>
-            <span className="text-[11px] font-mono text-slate-400">
-              {tr.error_type && !tr.passed ? `${tr.error_type} • ` : ''}
-              {tr.execution_time_ms} ms
-            </span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px]">
-            <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2">
-              <div className="text-slate-400 mb-0.5">Input</div>
-              <pre className="whitespace-pre-wrap text-slate-200">{tr.stdin_input || '(empty)'}</pre>
-            </div>
-            <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2">
-              <div className="text-slate-400 mb-0.5">Expected Output</div>
-              <pre className="whitespace-pre-wrap text-emerald-300">{tr.expected_output || '(empty)'}</pre>
-            </div>
-            <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2">
-              <div className="text-slate-400 mb-0.5">Actual Output</div>
-              <pre className={`whitespace-pre-wrap ${tr.passed ? 'text-emerald-300' : 'text-rose-300'}`}>
-                {tr.actual_output || '(empty)'}
-              </pre>
-            </div>
-          </div>
-          {!tr.passed && tr.error && (
-            <pre className="rounded-lg bg-rose-950/60 border border-rose-500/30 p-2 text-[11px] font-mono text-rose-200 whitespace-pre-wrap">
-              {tr.error}
-            </pre>
-          )}
-        </div>
-      ))}
-    </div>
-  );
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none exam-no-print relative overflow-x-hidden">
@@ -1311,7 +1326,9 @@ export const StudentExamRoomPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="text-base font-medium leading-relaxed whitespace-pre-line">{currentQ.question_text}</div>
+            {currentQ.question_type !== 'coding' && (
+              <div className="text-base font-medium leading-relaxed whitespace-pre-line">{currentQ.question_text}</div>
+            )}
 
             {currentQ.question_type === 'output_based' && currentQ.code_snippet && (
               <div className="rounded-xl overflow-hidden border border-slate-700 bg-slate-950">
@@ -1359,256 +1376,66 @@ export const StudentExamRoomPage: React.FC = () => {
                 })}
               </div>
             ) : (
-              <div className="space-y-4 select-text">
-                {(currentQ.input_description || currentQ.output_description || currentQ.constraints) && (
-                  <div className="rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900 p-3.5 space-y-2 text-xs">
-                    {currentQ.input_description && (
-                      <div>
-                        <strong className="text-indigo-700 dark:text-indigo-300 block mb-0.5">Input Format:</strong>
-                        <p className="whitespace-pre-line text-slate-700 dark:text-slate-200">{currentQ.input_description}</p>
-                      </div>
-                    )}
-                    {currentQ.output_description && (
-                      <div>
-                        <strong className="text-indigo-700 dark:text-indigo-300 block mb-0.5">Output Format:</strong>
-                        <p className="whitespace-pre-line text-slate-700 dark:text-slate-200">{currentQ.output_description}</p>
-                      </div>
-                    )}
-                    {currentQ.constraints && (
-                      <div>
-                        <strong className="text-indigo-700 dark:text-indigo-300">Constraints:</strong>{' '}
-                        <span className="font-mono whitespace-pre-line">{currentQ.constraints}</span>
-                      </div>
-                    )}
-                    <div className="pt-1 border-t border-indigo-200/60 dark:border-indigo-900/60 text-[11px] text-indigo-700/90 dark:text-indigo-300/90">
-                      Stdin Tip: Each test case runs separately via <code className="font-mono">input()</code> / <code className="font-mono">sys.stdin.read()</code>. Keep <code className="font-mono">input()</code> empty (no prompt text).
-                    </div>
-                  </div>
-                )}
-
-                {currentQ.public_test_cases.length > 0 && (
-                  <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-600 dark:text-slate-300">Public Sample Test Cases</span>
-                      <span className="text-[11px] text-slate-400">Exact line breaks preserved below</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {currentQ.public_test_cases.map((tc, i) => (
-                        <div key={i} className="rounded-lg bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-700 p-2.5 font-mono text-[11px] space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-400 font-semibold">Sample #{i + 1}</span>
-                            <button
-                              type="button"
-                              onClick={() => setStdinInput(tc.input || '')}
-                              className="text-[10px] font-sans font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-400 hover:bg-indigo-500/25 transition"
-                            >
-                              Load into Stdin
-                            </button>
-                          </div>
-                          <div>
-                            <div className="text-slate-400 mb-0.5">Input:</div>
-                            <pre className="whitespace-pre-wrap rounded bg-slate-100 dark:bg-slate-900/90 px-2 py-1 text-slate-800 dark:text-slate-100">{tc.input || '(none)'}</pre>
-                          </div>
-                          <div>
-                            <div className="text-slate-400 mb-0.5">Expected Output:</div>
-                            <pre className="whitespace-pre-wrap rounded bg-slate-100 dark:bg-slate-900/90 px-2 py-1 text-emerald-600 dark:text-emerald-400">{tc.expected_output}</pre>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 text-xs space-y-2">
-                  <div className="font-semibold text-emerald-700 dark:text-emerald-300">
-                    Quick Guide for First-Time Python Coding
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-700 dark:text-slate-300">
-                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
-                      <strong>1. Read Input:</strong> Use <code className="font-mono">input()</code> with empty parentheses — never write prompt text like <code className="font-mono">input("Enter:")</code>.
-                    </div>
-                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
-                      <strong>2. Test with Run Code:</strong> Click <strong>Run Code</strong> to check your output against Sample #1 &amp; #2 without submitting.
-                    </div>
-                    <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-2">
-                      <strong>3. Save with Submit Answer:</strong> When tests pass, click <strong>Submit Answer</strong> to save &amp; grade this question.
-                    </div>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                    Common patterns: <span className="text-indigo-600 dark:text-indigo-300">n = int(input())</span> &bull;{' '}
-                    <span className="text-indigo-600 dark:text-indigo-300">nums = list(map(int, input().split()))</span> &bull;{' '}
-                    <span className="text-indigo-600 dark:text-indigo-300">s = set(map(int, input().split()))</span>
-                  </div>
-                </div>
-
-                <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700">
-                  <div className="bg-slate-900 text-slate-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-slate-800">
-                    <span className="font-mono font-semibold">main.py (Python 3)</span>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => updateCurrentQuestion({ submitted_code: '' }, true)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
-                      >
-                        <Eraser className="w-3 h-3" /> Clear
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCurrentQuestion(
-                            { submitted_code: currentQ.starter_code || DEFAULT_PYTHON_STARTER },
-                            true,
-                          )
+              <div className="space-y-3 select-text">
+                <CodingWorkspace
+                  mode="exam"
+                  title={currentQ.topic || 'Coding Problem'}
+                  questionLabel={`Q${currentQ.question_order} of ${questions.length}`}
+                  language={session.coding_language || 'python'}
+                  topic={currentQ.topic}
+                  difficulty={currentQ.difficulty}
+                  description={currentQ.question_text}
+                  inputFormat={currentQ.input_description}
+                  outputFormat={currentQ.output_description}
+                  constraints={currentQ.constraints}
+                  publicTestCases={currentQ.public_test_cases || []}
+                  code={currentQ.submitted_code ?? currentQ.starter_code ?? DEFAULT_PYTHON_STARTER}
+                  starterCode={currentQ.starter_code || DEFAULT_PYTHON_STARTER}
+                  onChangeCode={(val) => updateCurrentQuestion({ submitted_code: val }, false)}
+                  stdinInput={stdinInput}
+                  onChangeStdin={setStdinInput}
+                  onRunCode={handleRunCode}
+                  onSubmitCode={handleSubmitCode}
+                  running={runningCode}
+                  submitting={submittingCode}
+                  submitLabel="Save & Evaluate"
+                  runOutput={execOutput}
+                  testResults={testEvalSummary || runSampleEval}
+                  submitResult={
+                    testEvalSummary
+                      ? {
+                          submission_status: `${testEvalSummary.passed_tests} / ${testEvalSummary.total_tests} Cases Passed`,
+                          passed_test_cases: testEvalSummary.passed_tests,
+                          total_test_cases: testEvalSummary.total_tests,
+                          execution_time_ms: testEvalSummary.execution_time_ms,
+                          summary_text: `Public Sample Tests: ${
+                            testEvalSummary.public_passed_tests ??
+                            testEvalSummary.public_test_results.filter((t) => t.passed).length
+                          }/${
+                            testEvalSummary.public_total_tests ?? testEvalSummary.public_test_results.length
+                          } Passed${
+                            testEvalSummary.hidden_total_tests
+                              ? ` • ${testEvalSummary.hidden_total_tests} Hidden Test Case(s) Evaluated on Server`
+                              : ''
+                          }`,
                         }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
-                      >
-                        <RotateCcw className="w-3 h-3" /> Reset
-                      </button>
-                    </div>
-                  </div>
-                  <Editor
-                    height="380px"
-                    defaultLanguage="python"
-                    theme="vs-dark"
-                    value={currentQ.submitted_code ?? currentQ.starter_code ?? DEFAULT_PYTHON_STARTER}
-                    onChange={(val) => updateCurrentQuestion({ submitted_code: val ?? '' }, false)}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 13,
-                      lineNumbers: 'on',
-                      tabSize: 4,
-                      insertSpaces: true,
-                      autoIndent: 'full',
-                      scrollBeyondLastLine: false,
-                      wordWrap: 'on',
-                      padding: { top: 12, bottom: 12 },
-                      automaticLayout: true,
-                    }}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium mb-1">
-                      Custom Stdin Input <span className="text-[11px] text-slate-400">(click 'Load into Stdin' above or type custom input lines)</span>
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={stdinInput}
-                      onChange={(e) => setStdinInput(e.target.value)}
-                      placeholder="Enter test input lines..."
-                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs p-2.5"
-                    />
-                  </div>
-                  <div className="flex items-end gap-2">
-                    <button
-                      type="button"
-                      disabled={runningCode || submittingCode}
-                      onClick={handleRunCode}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white py-2.5 text-xs font-semibold transition disabled:opacity-50"
-                      title="Test your code against Custom Stdin and Sample Cases without submitting"
-                    >
-                      <Play className="w-3.5 h-3.5" /> {runningCode ? 'Running...' : 'Run Code'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={submittingCode || runningCode}
-                      onClick={handleSubmitCode}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 text-xs font-semibold transition disabled:opacity-50"
-                      title="Save and grade your coding answer against all test cases"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> {submittingCode ? 'Evaluating...' : 'Submit Answer'}
-                    </button>
-                  </div>
-                </div>
-
-                {execOutput && (
-                  <div className="rounded-xl bg-slate-950 border border-slate-800 text-slate-100 p-3.5 font-mono text-xs space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 border-b border-slate-800 pb-2">
-                      <span className="flex items-center gap-1.5">
-                        <Terminal className="w-3.5 h-3.5 text-indigo-400" />
-                        Execution Status:{' '}
-                        <span className={execOutput.error_type ? 'text-rose-400 font-semibold' : 'text-emerald-400 font-semibold'}>
-                          {execOutput.error_type || execOutput.status}
-                        </span>
-                      </span>
-                      <span>{execOutput.execution_time_ms} ms</span>
-                    </div>
-                    {execOutput.stdout && (
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">Program Output</div>
-                        <pre className="text-emerald-300 whitespace-pre-wrap">{execOutput.stdout}</pre>
-                      </div>
-                    )}
-                    {execOutput.stderr && (
-                      <div className="space-y-1.5">
-                        <div className="text-[10px] uppercase tracking-wider text-rose-400 mb-1">
-                          {execOutput.error_type || 'Error Details'}
-                        </div>
-                        <pre className="text-rose-300 whitespace-pre-wrap">{execOutput.stderr}</pre>
-                        <div className="font-sans text-[11px] rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-amber-200">
-                          {execOutput.stderr.includes('EOFError')
-                            ? 'Hint: EOFError means your code called input() more times than the number of lines in Custom Stdin Input. Check Input Format or click "Load into Stdin".'
-                            : execOutput.stderr.includes('SyntaxError') || execOutput.stderr.includes('IndentationError')
-                            ? 'Hint: Check for missing colons (:), unclosed brackets (), or extra/missing indentation spaces.'
-                            : 'Hint: Read the line number above and compare how many values your code reads vs the Sample Input format.'}
-                        </div>
-                      </div>
-                    )}
-                    {!execOutput.stdout && !execOutput.stderr && <div className="text-slate-500">(no output produced)</div>}
-                  </div>
-                )}
-
-                {runSampleEval && !testEvalSummary && (
-                  <div className="rounded-xl border border-indigo-500/30 bg-slate-900/80 p-4 text-xs space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="font-bold text-sm text-white">Test Evaluation (Dry Run)</div>
-                        <div className="text-slate-400 mt-0.5">
-                          Overall: <strong className="text-indigo-300">{runSampleEval.public_passed_tests} / {runSampleEval.public_total_tests} Sample Tests Passed</strong> &bull; {runSampleEval.execution_time_ms} ms
-                        </div>
-                      </div>
-                      <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 text-[11px] font-semibold">
-                        Code Not Submitted Yet
-                      </span>
-                    </div>
-                    {renderSampleTestCards(runSampleEval.public_test_results || [])}
-                  </div>
-                )}
-
-                {testEvalSummary && (
-                  <div className="rounded-xl border border-emerald-500/30 bg-slate-900/90 p-4 text-xs space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="font-bold text-sm text-white">Test Evaluation &amp; Server Grading</div>
-                        <div className="text-slate-300 mt-0.5">
-                          Public Sample Tests:{' '}
-                          <strong className="text-emerald-400">
-                            {testEvalSummary.public_passed_tests ?? testEvalSummary.public_test_results.filter((t) => t.passed).length} /{' '}
-                            {testEvalSummary.public_total_tests ?? testEvalSummary.public_test_results.length} Passed
-                          </strong>
-                          {typeof testEvalSummary.execution_time_ms === 'number' && ` • ${testEvalSummary.execution_time_ms} ms`}
-                        </div>
-                      </div>
-                      <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold">
-                        Answer Saved
-                      </span>
-                    </div>
-
-                    {renderSampleTestCards(testEvalSummary.public_test_results || [])}
-
-                    {(testEvalSummary.hidden_total_tests || 0) > 0 && (
-                      <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-300">
-                          <strong>Private Evaluation Tests:</strong> {testEvalSummary.hidden_total_tests} hidden test case(s) evaluated securely on the server (inputs &amp; expected outputs remain private).
-                        </span>
-                        <span className="font-semibold text-indigo-300">
-                          Total Server Score Basis: {testEvalSummary.passed_tests} / {testEvalSummary.total_tests} Cases Passed
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )}
+                      : null
+                  }
+                  bottomTab={examBottomTab}
+                  onChangeBottomTab={setExamBottomTab}
+                  bottomCollapsed={examBottomCollapsed}
+                  onToggleBottomCollapsed={() => setExamBottomCollapsed((c) => !c)}
+                  onFormatToast={(msg) => showToast(msg, 'success')}
+                  restrictCopyPaste={session.proctor_copy_paste_restrict !== false}
+                  onCopyPasteBlocked={(evtType) =>
+                    logMonitoringEvent(evtType, { inside_exam_editor: true }, undefined, {
+                      title: 'Clipboard Action Logged',
+                      message: 'Clipboard restriction is active during this examination.',
+                      cooldownMs: 4000,
+                    })
+                  }
+                  heightClassName="min-h-[560px]"
+                />
               </div>
             )}
           </div>
@@ -1640,46 +1467,89 @@ export const StudentExamRoomPage: React.FC = () => {
               <div className="font-mono text-slate-500">{user?.student_code}</div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold flex items-center gap-1">
-                  <Camera className="w-3.5 h-3.5 text-indigo-600" /> Live Camera
-                </span>
-                <span className={`font-semibold ${cameraOk ? 'text-emerald-600' : 'text-rose-600'}`}>
-                  {cameraOk ? 'Active (No Mic)' : 'Disconnected'}
-                </span>
+            {session.require_camera_proctoring === false ? (
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 text-xs space-y-1">
+                <div className="font-semibold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                  <VideoOff className="w-3.5 h-3.5" /> Standard Examination
+                </div>
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  Camera Disabled for this session. Browser integrity &amp; timer rules remain active.
+                </p>
               </div>
-              <div className="aspect-video rounded-xl bg-slate-950 overflow-hidden flex items-center justify-center">
-                <video ref={videoRef} autoPlay playsInline muted className={`w-full h-full object-cover ${cameraOk ? 'block' : 'hidden'}`} />
-                {!cameraOk && <VideoOff className="w-6 h-6 text-rose-400" />}
-              </div>
-              {cameraOk && (
-                <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">
-                  <span
-                    className={`px-2 py-0.5 rounded-full ${
-                      faceStatus === 'single_face'
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : faceStatus === 'pending'
-                        ? 'bg-slate-100 text-slate-600'
-                        : 'bg-rose-100 text-rose-700'
-                    }`}
-                  >
-                    Face: {faceStatus.replace('_', ' ')}
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold flex items-center gap-1">
+                    <Camera className="w-3.5 h-3.5 text-indigo-600" /> Live Camera
                   </span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full ${
-                      lightingStatus === 'ok'
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : lightingStatus === 'pending'
-                        ? 'bg-slate-100 text-slate-600'
-                        : 'bg-amber-100 text-amber-700'
-                    }`}
-                  >
-                    Lighting: {cameraObstructed ? 'obstructed' : lightingStatus.replace('_', ' ')}
+                  <span className={`font-semibold ${cameraOk ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {cameraOk ? (session.require_microphone ? 'Active (Cam + Mic)' : 'Active (No Mic)') : 'Disconnected'}
                   </span>
                 </div>
-              )}
-            </div>
+                <div className="aspect-video rounded-xl bg-slate-950 overflow-hidden flex items-center justify-center relative">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    style={
+                      cameraFraming
+                        ? {
+                            transform: `scale(${cameraFraming.scale}) translate(${cameraFraming.translateXPercent}%, ${cameraFraming.translateYPercent}%)`,
+                          }
+                        : undefined
+                    }
+                    className={`w-full h-full object-cover transition-transform duration-500 ease-out ${cameraOk ? 'block' : 'hidden'}`}
+                  />
+                  {cameraOk && softBackdrop && (
+                    <div
+                      className="pointer-events-none absolute inset-0"
+                      style={{
+                        background:
+                          'radial-gradient(ellipse 38% 50% at 50% 44%, transparent 55%, rgba(15, 23, 42, 0.72) 100%)',
+                        backdropFilter: 'blur(3px)',
+                      }}
+                    />
+                  )}
+                  {cameraOk && (
+                    <button
+                      type="button"
+                      onClick={() => setSoftBackdrop((v) => !v)}
+                      className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 hover:bg-black/80 text-[10px] font-medium text-white border border-white/20"
+                    >
+                      {softBackdrop ? 'Normal' : 'Blur BG'}
+                    </button>
+                  )}
+                  {!cameraOk && <VideoOff className="w-6 h-6 text-rose-400" />}
+                </div>
+                {cameraOk && (
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">
+                    <span
+                      className={`px-2 py-0.5 rounded-full ${
+                        faceStatus === 'single_face'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : faceStatus === 'pending'
+                          ? 'bg-slate-100 text-slate-600'
+                          : 'bg-rose-100 text-rose-700'
+                      }`}
+                    >
+                      Face: {faceStatus.replace('_', ' ')}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full ${
+                        lightingStatus === 'ok'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : lightingStatus === 'pending'
+                          ? 'bg-slate-100 text-slate-600'
+                          : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
+                      Lighting: {cameraObstructed ? 'obstructed' : lightingStatus.replace('_', ' ')}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 text-xs">
               <div className="flex justify-between font-medium">

@@ -1,14 +1,20 @@
-"""AI-powered Practice Arena coding question generator reusing configured exam AI providers,
-strict student-curriculum boundaries (e.g. no split()/lists before students learn them),
-and isolated Python sandbox verification.
+"""Curriculum-aware AI Practice Arena coding question generator reusing configured exam AI providers,
+strict topic-checklist AST validation, and isolated Python sandbox verification.
 """
 
-import ast
 import logging
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from app.ai.curriculum import (
+    CURRICULUM_MODULES,
+    PRACTICE_QUESTION_TYPES,
+    STAGE_TO_DEFAULT_TOPICS,
+    build_curriculum_prompt_block,
+    resolve_curriculum_capabilities,
+    validate_question_curriculum_and_difficulty,
+)
 from app.ai.question_generator import (
     AIProviderError,
     _call_llm_provider,
@@ -23,207 +29,109 @@ from app.ai.question_generator import (
 
 logger = logging.getLogger(__name__)
 
-# Ordered Python curriculum stages so AI never gives unlearned features (like split() or lists to loop beginners)
-LEARNING_STAGE_SPECS: Dict[str, Dict[str, Any]] = {
-    "basics": {
-        "label": "Basics Only (Variables, Input/Output & Math)",
-        "topics": ["Variables", "Data Types", "Operators"],
-        "prompt_rules": (
-            "Students ONLY know print(), input(), int()/float()/str(), variables, and arithmetic operators (+, -, *, /, //, %, **). "
-            "FORBIDDEN: Do NOT use if/else, loops (for/while), def functions, lists, tuples, sets, dicts, .split(), or map(). "
-            "All multiple inputs MUST be on SEPARATE LINES (e.g., line 1: 4, line 2: 9) so students read them with separate input() lines."
-        ),
-    },
-    "conditions": {
-        "label": "Up to If / Elif / Else",
-        "topics": ["Variables", "Data Types", "Operators", "Conditional Statements"],
-        "prompt_rules": (
-            "Students ONLY know variables, input()/print(), arithmetic/comparison/logical operators, and if/elif/else. "
-            "FORBIDDEN: Do NOT use for/while loops, def functions, lists, tuples, sets, dicts, .split(), or map(). "
-            "If the problem takes 2 or 3 numbers (like max of 3 numbers), give EACH number on its OWN LINE (example_input: '4\\n9\\n2', NOT '4 9 2') "
-            "so students can solve it simply using a = int(input()), b = int(input()), c = int(input())."
-        ),
-    },
-    "loops": {
-        "label": "Up to Loops (for / while) — Beginner Standard",
-        "topics": ["Variables", "Data Types", "Operators", "Conditional Statements", "Loops", "Nested Loops"],
-        "prompt_rules": (
-            "Students have ONLY learned variables, input()/print(), operators, if/elif/else, and for/while loops with range(). "
-            "FORBIDDEN: Students have NOT learned .split(), map(), list comprehensions, lists, tuples, sets, dicts, lambda, or def functions yet! "
-            "NEVER give space-separated numbers on one line like '4 9 2' or '1 2 3 4'. "
-            "Instead, ALWAYS give one number per line (e.g. first line N, followed by N separate lines, OR 2-3 separate input() lines)."
-        ),
-    },
-    "functions": {
-        "label": "Up to Functions (def)",
-        "topics": ["Variables", "Data Types", "Operators", "Conditional Statements", "Loops", "Nested Loops", "Functions"],
-        "prompt_rules": (
-            "Students know basics, if/else, loops, and def functions, but have NOT learned lists, dicts, or .split() yet. "
-            "FORBIDDEN: Do NOT use .split(), map(), lists, tuples, sets, or dicts. Keep multi-value stdin inputs on separate lines."
-        ),
-    },
-    "lists_strings": {
-        "label": "Up to Lists & Strings (.split() allowed)",
-        "topics": ["Variables", "Data Types", "Operators", "Conditional Statements", "Loops", "Nested Loops", "Functions", "Lists", "Strings"],
-        "prompt_rules": (
-            "Students know up to lists and strings including .split(), indexing, and slicing. "
-            "Avoid dictionaries, sets, tuples, or file handling."
-        ),
-    },
-    "full": {
-        "label": "Full Python Syllabus",
-        "topics": [
-            "Variables",
-            "Data Types",
-            "Operators",
-            "Conditional Statements",
-            "Loops",
-            "Nested Loops",
-            "Functions",
-            "Lists",
-            "Tuples",
-            "Sets",
-            "Dictionaries",
-            "Strings",
-            "File Handling",
-            "Other Python Topics",
-        ],
-        "prompt_rules": "Any standard Python 3 topic and stdin format is allowed.",
-    },
-}
-
-_MULTI_NUM_ONE_LINE_RE = re.compile(r"^\s*-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){1,}\s*$")
-
 
 def _norm_title(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
-def _stage_spec(learning_stage: str) -> Dict[str, Any]:
-    return LEARNING_STAGE_SPECS.get((learning_stage or "loops").strip().lower(), LEARNING_STAGE_SPECS["loops"])
+def _resolve_effective_topics(
+    completed_topics: List[str] | None,
+    learning_stage: str | None,
+) -> List[str]:
+    cleaned = [str(t).strip() for t in (completed_topics or []) if str(t).strip()]
+    if cleaned:
+        return cleaned
+    stage_key = (learning_stage or "loops").strip().lower()
+    return list(STAGE_TO_DEFAULT_TOPICS.get(stage_key, STAGE_TO_DEFAULT_TOPICS["loops"]))
 
 
-def _check_curriculum_compliance(
-    *,
-    learning_stage: str,
-    reference_solution: str,
-    input_format: str,
-    test_cases: List[Dict[str, Any]],
-) -> Optional[str]:
-    """Reject questions whose solution or input format relies on Python features students haven't learned yet."""
-    stage = (learning_stage or "loops").strip().lower()
-    if stage == "full":
-        return None
-
-    # Before lists_strings, disallow split(), map(), list/dict/set literals & space-separated multi-number lines
-    if stage in ("basics", "conditions", "loops", "functions"):
-        if "space-separated" in (input_format or "").lower() or "space separated" in (input_format or "").lower():
-            return (
-                f"Input format '{input_format}' uses space-separated values on one line, "
-                "which requires .split() not yet taught in this stage."
-            )
-        for tc in test_cases:
-            for line in (tc.get("input_data") or "").splitlines():
-                if _MULTI_NUM_ONE_LINE_RE.match(line):
-                    return (
-                        f"Test input '{line.strip()}' puts multiple numbers on one line; "
-                        "use one input per line before Lists/Strings (.split() stage)."
-                    )
-
-    try:
-        tree = ast.parse(reference_solution or "")
-    except SyntaxError as exc:
-        return f"Reference solution syntax error: {exc.msg}"
-
-    for node in ast.walk(tree):
-        if stage in ("basics", "conditions", "loops", "functions"):
-            if isinstance(node, ast.Attribute) and node.attr in ("split", "rsplit", "splitlines"):
-                return f"Uses .{node.attr}() before Lists/Strings stage."
-            if isinstance(node, ast.Name) and node.id in ("map", "list", "dict", "set", "tuple") and isinstance(node.ctx, ast.Load):
-                return f"Uses {node.id}() before Data Structures stage."
-            if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)):
-                return f"Uses {type(node).__name__} before Data Structures stage."
-        if stage in ("basics", "conditions", "loops"):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                return "Uses def functions before Functions stage."
-        if stage in ("basics", "conditions"):
-            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                return "Uses loops before Loops stage."
-        if stage == "basics":
-            if isinstance(node, (ast.If, ast.IfExp)):
-                return "Uses if/else conditionals before Conditional Statements stage."
-        if stage == "lists_strings":
-            if isinstance(node, (ast.Dict, ast.Set, ast.DictComp, ast.SetComp)):
-                return f"Uses {type(node).__name__} before Dictionaries/Sets stage."
-    return None
-
-
-def _build_practice_system_prompt() -> str:
+def _build_practice_system_prompt(language: str) -> str:
     return (
-        "You are an expert Python instructor designing crystal-clear hands-on coding challenges for beginners on DRISHTI Practice Arena. "
-        "Every challenge MUST strictly stay inside the students' current learning stage, be solvable in standard Python 3, "
-        "and include verified test cases matching reference_solution stdout.\n"
+        f"You are an expert {language.upper()} instructor designing beginner-friendly, curriculum-compliant coding challenges "
+        "for the DRISHTI Practice Arena. Every challenge MUST strictly stay inside the instructor's selected taught concepts, "
+        "never introduce untaught syntax (like .split(), map(), lists, or functions unless explicitly listed), and include "
+        "verified test cases whose expected outputs match the reference_solution stdout.\n"
         "Respond ONLY with valid JSON — no markdown prose outside JSON."
     )
+
+
+def _question_type_guidance(qtype: str) -> str:
+    mapping = {
+        "basic_coding": "Direct, straightforward coding task applying core learned concepts step by step.",
+        "logic_building": "Logical reasoning problem using ONLY taught conditionals/loops without advanced syntax.",
+        "output_prediction": "Present a clear snippet or tracing challenge and write an equivalent interactive stdin/stdout task.",
+        "find_fix_error": "Describe a buggy requirement or edge case where the student implements the clean corrected program.",
+        "real_world": "Practical beginner scenario (billing, attendance, grades, temperature, counts) using taught concepts only.",
+        "concept_application": "Apply two or more selected concepts cleanly together.",
+    }
+    return mapping.get(qtype or "basic_coding", mapping["basic_coding"])
+
+
+def _difficulty_guidance(difficulty: str) -> str:
+    if difficulty == "easy":
+        return "Difficulty EASY: Direct application of learned concepts, simple logic, one primary concept, beginner-friendly statements."
+    if difficulty == "medium":
+        return "Difficulty MEDIUM: Combine two or more learned concepts with moderate logical thinking, NO unfamiliar syntax."
+    if difficulty == "hard":
+        return "Difficulty HARD: Challenging multi-condition or loop iteration logic using ONLY the already-taught concepts — NEVER add untaught topics."
+    return "Distribute difficulty across easy, medium, and hard while strictly staying inside taught concepts."
 
 
 def _build_practice_user_prompt(
     *,
     count: int,
+    language: str,
     topic: str,
     difficulty: str,
-    learning_stage: str,
+    question_type: str,
+    selected_topics: List[str],
     instructions: str,
     allowed_topics: List[str],
     avoid_titles: List[str],
 ) -> str:
-    spec = _stage_spec(learning_stage)
-    stage_topics = [t for t in allowed_topics if t in spec["topics"]] or spec["topics"]
+    curr_block = build_curriculum_prompt_block(selected_topics, language=language)
+    caps = resolve_curriculum_capabilities(selected_topics)
 
     topic_rule = (
-        f"Cover a varied beginner-friendly selection strictly from: {', '.join(stage_topics)}."
+        f"Topic focus: Pick naturally from [{', '.join(selected_topics)}] (tagged under category from: {', '.join(allowed_topics)})."
         if topic.lower() in ("mixed", "all", "auto")
         else f"Every question MUST focus strictly on topic '{topic}'."
-    )
-    diff_rule = (
-        "Distribute difficulties cleanly across 'easy', 'medium', and 'hard'."
-        if difficulty == "mixed"
-        else f"Every question MUST have difficulty '{difficulty}'."
     )
     avoid_block = ""
     if avoid_titles:
         sample = avoid_titles[-25:]
         avoid_block = "\nDO NOT repeat or closely copy any of these existing titles:\n- " + "\n- ".join(sample) + "\n"
 
-    extra_block = f"\nInstructor Focus / Notes:\n{instructions.strip()}\n" if instructions.strip() else ""
+    extra_block = f"\nInstructor Additional Instructions:\n{instructions.strip()}\n" if instructions.strip() else ""
 
-    if learning_stage in ("basics", "conditions", "loops", "functions"):
+    if not caps["allow_split"]:
         multi_input_example = (
-            '      "input_format": "Three integers on separate lines.",\n'
+            '      "input_format": "Each input value on a separate line (read with separate input() lines).",\n'
             '      "example_input": "4\\n9\\n2",\n'
             '      "reference_solution": "a = int(input())\\nb = int(input())\\nc = int(input())\\n...",\n'
         )
     else:
         multi_input_example = (
-            '      "input_format": "Description of stdin input",\n'
-            '      "example_input": "5",\n'
-            '      "reference_solution": "n = int(input())\\nprint(\\"Even\\" if n % 2 == 0 else \\"Odd\\")",\n'
+            '      "input_format": "Clean stdin description",\n'
+            '      "example_input": "4 9 2",\n'
+            '      "reference_solution": "complete standalone runnable solution reading stdin and printing stdout",\n'
         )
 
     return (
-        f"Generate EXACTLY {count} distinct Python coding practice question(s).\n"
-        f"STUDENT LEARNING STAGE ({spec['label']}):\n{spec['prompt_rules']}\n\n"
+        f"Generate EXACTLY {count} distinct {language.upper()} coding practice question(s).\n"
+        f"{curr_block}\n"
+        f"{_difficulty_guidance(difficulty)}\n"
+        f"Question Style ({question_type}): {_question_type_guidance(question_type)}\n"
         f"{topic_rule}\n"
-        f"{diff_rule}\n"
         f"{extra_block}"
         f"{avoid_block}\n"
         "CRITICAL IO & VALIDATION RULES:\n"
-        "1. Every question MUST be a complete stdin -> stdout Python 3 program problem.\n"
-        "2. 'reference_solution' MUST read input from stdin using input() and print final result via print().\n"
-        "3. 'starter_code' MUST only contain '# Write your Python solution here\\n' — NEVER include the solution.\n"
+        "1. Every question MUST be a complete stdin -> stdout program.\n"
+        "2. 'reference_solution' MUST read input from stdin and print the exact result to stdout.\n"
+        "3. 'starter_code' MUST only contain '# Write your solution here\\n' — NEVER include solution logic.\n"
         "4. Provide 3 or 4 test_cases per question: at least 1 public (is_hidden: false) matching example_input/example_output, and 1-2 hidden (is_hidden: true).\n"
-        "5. Provide 2-3 helpful beginner hints in 'hints' without giving away full solution code.\n\n"
-        "Return strict JSON in this exact structure:\n"
+        "5. Provide 2-3 progressive beginner hints in 'hints' without giving away the answer.\n\n"
+        "Return strict JSON in this exact format:\n"
         "{\n"
         '  "questions": [\n'
         "    {\n"
@@ -252,9 +160,10 @@ def _build_practice_user_prompt(
 def _normalize_and_validate_practice_item(
     raw: Dict[str, Any],
     *,
+    language: str,
     requested_topic: str,
     requested_difficulty: str,
-    learning_stage: str,
+    selected_topics: List[str],
     allowed_topics: List[str],
     seen_titles: set[str],
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -269,12 +178,10 @@ def _normalize_and_validate_practice_item(
     if len(description) < 10:
         return None, f"Question '{title}' has missing description."
 
-    spec = _stage_spec(learning_stage)
-    stage_topics = [t for t in allowed_topics if t in spec["topics"]] or spec["topics"]
     if requested_topic.lower() not in ("mixed", "all", "auto") and requested_topic in allowed_topics:
         topic = requested_topic
     else:
-        topic, _ = normalize_and_validate_topic(str(raw.get("topic") or stage_topics[0]), stage_topics)
+        topic, _ = normalize_and_validate_topic(str(raw.get("topic") or "Variables"), allowed_topics)
 
     raw_diff = str(raw.get("difficulty") or "easy").strip().lower()
     if requested_difficulty in ("easy", "medium", "hard"):
@@ -309,25 +216,41 @@ def _normalize_and_validate_practice_item(
         return None, f"Question '{title}' omitted reference_solution."
 
     input_format = str(raw.get("input_format") or "").strip()
-    curr_err = _check_curriculum_compliance(
-        learning_stage=learning_stage,
+    curr_ok, curr_err, validation_summary = validate_question_curriculum_and_difficulty(
+        language=language,
+        selected_topics=selected_topics,
+        difficulty=difficulty,
         reference_solution=reference_solution,
+        starter_code=None,
         input_format=input_format,
         test_cases=parsed_cases,
     )
-    if curr_err:
-        return None, f"Question '{title}' exceeds student level ({learning_stage}): {curr_err}"
+    if not curr_ok:
+        return None, f"Question '{title}' failed curriculum check: {curr_err}"
 
-    public_for_val = [{"input": c["input_data"], "expected_output": c["expected_output"]} for c in parsed_cases if not c["is_hidden"]]
-    hidden_for_val = [{"input": c["input_data"], "expected_output": c["expected_output"]} for c in parsed_cases if c["is_hidden"]]
-    ok_ref, ref_err = validate_coding_reference_solution(reference_solution, public_for_val, hidden_for_val)
-    if not ok_ref:
-        return None, f"Question '{title}' failed sandbox check: {ref_err}"
-
-    starter_code = sanitize_coding_starter_code(
-        str(raw.get("starter_code") or "# Write your Python solution here\n"),
-        reference_solution,
-    )
+    if language == "python":
+        public_for_val = [
+            {"input": c["input_data"], "expected_output": c["expected_output"]}
+            for c in parsed_cases
+            if not c["is_hidden"]
+        ]
+        hidden_for_val = [
+            {"input": c["input_data"], "expected_output": c["expected_output"]}
+            for c in parsed_cases
+            if c["is_hidden"]
+        ]
+        ok_ref, ref_err = validate_coding_reference_solution(reference_solution, public_for_val, hidden_for_val)
+        if not ok_ref:
+            return None, f"Question '{title}' failed sandbox check: {ref_err}"
+        validation_summary["test_cases_validated"] = True
+        starter_code = sanitize_coding_starter_code(
+            str(raw.get("starter_code") or "# Write your Python solution here\n"),
+            reference_solution,
+        )
+    else:
+        validation_summary["test_cases_validated"] = False
+        validation_summary["notes"] = f"Generated for {language}; multi-language sandbox execution unavailable."
+        starter_code = f"// Write your {language} solution here\n"
 
     first_public = next((c for c in parsed_cases if not c["is_hidden"]), parsed_cases[0])
     example_input = str(raw.get("example_input") or "").strip() or first_public["input_data"]
@@ -341,11 +264,12 @@ def _normalize_and_validate_practice_item(
             if txt and len(txt) <= 1800:
                 hints.append(txt)
     if not hints:
-        hints = [f"Break down the steps for {topic} and test your program on the sample input first."]
+        hints = [f"Break down the problem step by step using {', '.join(selected_topics[:3])}."]
 
     seen_titles.add(norm_t)
     return {
         "title": title,
+        "language": language,
         "topic": topic,
         "difficulty": difficulty,
         "description": description,
@@ -356,6 +280,9 @@ def _normalize_and_validate_practice_item(
         "example_output": example_output,
         "explanation": str(raw.get("explanation") or "").strip(),
         "starter_code": starter_code,
+        "reference_solution": reference_solution,
+        "curriculum_topics": selected_topics,
+        "validation_summary": validation_summary,
         "hints": hints,
         "test_cases": parsed_cases,
     }, None
@@ -366,6 +293,9 @@ def generate_practice_questions_with_ai(
     count: int,
     topic: str,
     difficulty: str,
+    language: str = "python",
+    question_type: str = "basic_coding",
+    completed_topics: List[str] | None = None,
     learning_stage: str = "loops",
     instructions: str = "",
     allowed_topics: List[str],
@@ -373,13 +303,15 @@ def generate_practice_questions_with_ai(
     provider_chain: List[Dict[str, Any]],
     on_provider_health: Optional[Callable[[str, bool, Optional[str], str], None]] = None,
 ) -> Dict[str, Any]:
-    """Generate and sandbox-verify coding Practice Arena questions respecting the selected student curriculum stage."""
+    """Generate and validate curriculum-compliant Practice Arena coding questions."""
     if not provider_chain:
         raise AIProviderError(
             503,
             "No active AI provider configured. Enable a provider and add an API key in Admin Settings -> AI Providers.",
         )
 
+    lang = (language or "python").strip().lower()
+    effective_topics = _resolve_effective_topics(completed_topics, learning_stage)
     target_count = max(1, min(15, int(count)))
     seen_titles: set[str] = {_norm_title(t) for t in (existing_titles or []) if _norm_title(t)}
     avoid_list = list(existing_titles or [])
@@ -393,7 +325,7 @@ def generate_practice_questions_with_ai(
     used_fallback = False
     started_at = time.monotonic()
 
-    sys_prompt = _build_practice_system_prompt()
+    sys_prompt = _build_practice_system_prompt(lang)
     max_rounds = 3
 
     for round_idx in range(max_rounds):
@@ -404,13 +336,15 @@ def generate_practice_questions_with_ai(
         batch_target = min(remaining, 6)
         extra_note = instructions or ""
         if rejection_notes and round_idx > 0:
-            extra_note = f"{extra_note}\nFix previous issue: {rejection_notes[-1]}".strip()
+            extra_note = f"{extra_note}\nFix previous curriculum/validation rejection: {rejection_notes[-1]}".strip()
 
         usr_prompt = _build_practice_user_prompt(
             count=batch_target,
+            language=lang,
             topic=topic,
             difficulty=difficulty,
-            learning_stage=learning_stage,
+            question_type=question_type,
+            selected_topics=effective_topics,
             instructions=extra_note,
             allowed_topics=allowed_topics,
             avoid_titles=avoid_list,
@@ -475,9 +409,10 @@ def generate_practice_questions_with_ai(
                 continue
             item, reason = _normalize_and_validate_practice_item(
                 raw_item,
+                language=lang,
                 requested_topic=topic,
                 requested_difficulty=difficulty,
-                learning_stage=learning_stage,
+                selected_topics=effective_topics,
                 allowed_topics=allowed_topics,
                 seen_titles=seen_titles,
             )
@@ -489,7 +424,7 @@ def generate_practice_questions_with_ai(
 
     if not accepted:
         detail = rejection_notes[-1] if rejection_notes else "AI did not return valid Python coding challenges."
-        raise AIProviderError(422, f"Failed to generate valid practice questions: {detail}")
+        raise AIProviderError(422, f"Failed to generate valid curriculum-compatible practice questions: {detail}")
 
     total_tokens = total_prompt_tokens + total_completion_tokens
     duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -504,4 +439,5 @@ def generate_practice_questions_with_ai(
         "estimated_cost_usd": _estimate_cost_usd(provider_used, model_used, total_prompt_tokens, total_completion_tokens),
         "duration_ms": duration_ms,
         "rejection_notes": rejection_notes[:5],
+        "curriculum_topics": effective_topics,
     }

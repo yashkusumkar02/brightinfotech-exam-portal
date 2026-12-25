@@ -800,6 +800,7 @@ def generate_and_prepare_exam_papers(
 
                 sub_req = AIGenerateRequest(
                     course_name=exam.course_name,
+                    coding_language=getattr(exam, "coding_language", "python") or "python",
                     completed_topics=allowed_topics or [exam.course_name],
                     syllabus_text=combined_ref[:2500] if combined_ref else None,
                     difficulty=exam.difficulty if exam.difficulty in ("easy", "medium", "hard", "mixed") else "mixed",
@@ -908,6 +909,7 @@ def generate_and_prepare_exam_papers(
                             output_description=item.get("output_description"),
                             syllabus_topic_verified=True,
                             validation_status="valid",
+                            validation_summary=dict(item.get("validation_summary") or {}),
                             public_test_cases=list(item.get("public_test_cases") or []),
                             hidden_test_cases=list(item.get("hidden_test_cases") or []),
                             is_ai_generated=True,

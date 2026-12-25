@@ -7,6 +7,21 @@
 export type LightingStatus = 'ok' | 'low_light' | 'dark' | 'overexposed' | 'pending';
 export type FaceStatus = 'single_face' | 'no_face' | 'multiple_faces' | 'off_center' | 'pending';
 
+export interface FaceBoxNormalized {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  frameWidth: number;
+  frameHeight: number;
+}
+
+export interface CameraFramingTransform {
+  scale: number;
+  translateXPercent: number;
+  translateYPercent: number;
+}
+
 export interface FrameProctoringResult {
   frameReady: boolean;
   meanLuminance: number;
@@ -18,6 +33,9 @@ export interface FrameProctoringResult {
   faceStatus: FaceStatus;
   faceCount: number;
   faceOffCenter?: boolean;
+  faceBox?: FaceBoxNormalized;
+  framingTransform?: CameraFramingTransform;
+  confidenceScore?: number;
   detectorMode: 'FaceDetector' | 'canvas_heuristic';
   message: string;
 }
@@ -173,10 +191,14 @@ export async function analyzeVideoFrame(video: HTMLVideoElement | null): Promise
   let faceStatus: FaceStatus = 'single_face';
   let faceOffCenter = false;
   let detectorMode: 'FaceDetector' | 'canvas_heuristic' = 'canvas_heuristic';
+  let faceBox: FaceBoxNormalized | undefined;
+  let framingTransform: CameraFramingTransform = { scale: 1.05, translateXPercent: 0, translateYPercent: 0 };
+  let confidenceScore = 0.85;
 
   if (obstructed || lightingStatus === 'dark') {
     faceCount = 0;
     faceStatus = 'no_face';
+    confidenceScore = 0.92;
   } else if (typeof window !== 'undefined' && typeof window.FaceDetector === 'function') {
     detectorMode = 'FaceDetector';
     try {
@@ -187,14 +209,35 @@ export async function analyzeVideoFrame(video: HTMLVideoElement | null): Promise
       faceCount = faces.length;
       if (faceCount === 0) {
         faceStatus = 'no_face';
+        confidenceScore = 0.88;
       } else if (faceCount === 1) {
         const box = faces[0].boundingBox;
         if (box && box.width > 0 && box.height > 0) {
+          faceBox = {
+            x: box.x,
+            y: box.y,
+            width: box.width,
+            height: box.height,
+            frameWidth: canvas.width,
+            frameHeight: canvas.height,
+          };
           const cx = (box.x + box.width / 2) / canvas.width;
           const cy = (box.y + box.height / 2) / canvas.height;
-          if (cx < 0.18 || cx > 0.82 || cy < 0.14 || cy > 0.86) {
+          const faceRatioH = box.height / canvas.height;
+          // Target smooth head-and-shoulders framing: center X=0.50, center Y=0.42, face height ~0.42 of preview
+          const idealScale = Math.min(1.42, Math.max(1.04, 0.40 / Math.max(0.18, faceRatioH)));
+          const tx = Math.max(-14, Math.min(14, (0.5 - cx) * 45));
+          const ty = Math.max(-14, Math.min(14, (0.42 - cy) * 45));
+          framingTransform = {
+            scale: Math.round(idealScale * 100) / 100,
+            translateXPercent: Math.round(tx * 10) / 10,
+            translateYPercent: Math.round(ty * 10) / 10,
+          };
+          confidenceScore = 0.94;
+          if (cx < 0.14 || cx > 0.86 || cy < 0.12 || cy > 0.88) {
             faceOffCenter = true;
             faceStatus = 'off_center';
+            confidenceScore = 0.78;
           } else {
             faceStatus = 'single_face';
           }
@@ -203,16 +246,19 @@ export async function analyzeVideoFrame(video: HTMLVideoElement | null): Promise
         }
       } else {
         faceStatus = 'multiple_faces';
+        confidenceScore = 0.93;
       }
     } catch {
       detectorMode = 'canvas_heuristic';
       faceCount = centerStdDev >= 8 ? 1 : 0;
       faceStatus = faceCount === 1 ? 'single_face' : 'no_face';
+      confidenceScore = 0.65;
     }
   } else {
     // Fallback heuristic when Shape Detection API is unavailable: flat frame (<7.5 stdDev) = no visible subject
     faceCount = centerStdDev >= 7.5 ? 1 : 0;
     faceStatus = faceCount === 1 ? 'single_face' : 'no_face';
+    confidenceScore = 0.62;
   }
 
   let message = 'Lighting & camera presence verified.';
@@ -243,6 +289,9 @@ export async function analyzeVideoFrame(video: HTMLVideoElement | null): Promise
     faceStatus,
     faceCount,
     faceOffCenter,
+    faceBox,
+    framingTransform,
+    confidenceScore,
     detectorMode,
     message,
   };

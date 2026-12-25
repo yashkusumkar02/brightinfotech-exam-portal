@@ -57,10 +57,13 @@ export interface Exam {
   title: string;
   description?: string | null;
   course_name: string;
+  coding_language?: string;
   batch_id?: string | null;
   batch_ids?: string[];
   batch_name?: string | null;
   assigned_student_ids?: string[];
+  proctoring_enabled_student_ids?: string[];
+  proctoring_disabled_student_ids?: string[];
   syllabus_topics: string[];
   has_syllabus_document?: boolean;
   exam_date: string;
@@ -89,6 +92,10 @@ export interface Exam {
   detect_no_face?: boolean;
   require_microphone?: boolean;
   capture_evidence?: boolean;
+  proctor_browser_visibility?: boolean;
+  proctor_copy_paste_restrict?: boolean;
+  proctor_camera_disconnect_alert?: boolean;
+  proctor_auto_submit_timer?: boolean;
   evidence_retention_days?: number;
   allow_question_pool_reuse?: boolean;
   max_tokens_budget?: number | null;
@@ -144,6 +151,7 @@ export interface ExamSessionData {
   attempt_id: string;
   exam_id: string;
   exam_title: string;
+  coding_language?: string;
   allow_navigation: boolean;
   require_camera_proctoring?: boolean;
   require_fullscreen?: boolean;
@@ -152,6 +160,10 @@ export interface ExamSessionData {
   detect_no_face?: boolean;
   require_microphone?: boolean;
   capture_evidence?: boolean;
+  proctor_browser_visibility?: boolean;
+  proctor_copy_paste_restrict?: boolean;
+  proctor_camera_disconnect_alert?: boolean;
+  proctor_auto_submit_timer?: boolean;
   warning_threshold?: number;
   warning_count?: number;
   max_tab_switches?: number;

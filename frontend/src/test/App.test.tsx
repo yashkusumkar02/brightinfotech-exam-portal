@@ -317,10 +317,11 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Create Smart Exam/i }));
     expect(await screen.findByText(/Create Smart Pre-Generated Examination/i)).toBeInTheDocument();
-    expect(screen.getByText(/MCQ Count/i)).toBeInTheDocument();
+    expect(screen.getByText(/22:00 IST/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /3\. Distribution/i }));
+    expect(await screen.findByText(/MCQ Count/i)).toBeInTheDocument();
     expect(screen.getByText(/Output Prediction Count/i)).toBeInTheDocument();
     expect(screen.getByText(/Programming \/ Coding Count/i)).toBeInTheDocument();
-    expect(screen.getByText(/22:00 IST/i)).toBeInTheDocument();
     expect(screen.queryByText(/Multiple Select Count/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Conceptual Question Count/i)).not.toBeInTheDocument();
   });
@@ -2069,19 +2070,71 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     fireEvent.click(screen.getByRole('button', { name: /AI Generate Questions/i }));
     expect(await screen.findByText(/AI Generate Practice Questions/i)).toBeInTheDocument();
     expect(screen.getByText(/Shared with Exam AI Engine/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/What have students learned so far/i)).toBeInTheDocument();
+    expect(screen.getByText(/2\. What Have Students Learned So Far\?/i)).toBeInTheDocument();
     expect(screen.getAllByText(/openai\/gpt-4o-mini/i).length).toBeGreaterThanOrEqual(1);
 
-    fireEvent.click(screen.getByRole('button', { name: /If \/ Else Decisions/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Beginner Preset/i }));
     fireEvent.click(screen.getByRole('button', { name: '5' }));
     fireEvent.click(screen.getByRole('button', { name: /Generate 5 Question\(s\)/i }));
     await waitFor(() => {
       expect(aiBody).not.toBeNull();
     });
     expect(aiBody.count).toBe(5);
-    expect(aiBody.learning_stage).toBe('conditions');
-    expect(aiBody.topic).toBe('Conditional Statements');
-    expect(aiBody.difficulty).toBe('easy');
+    expect(aiBody.language).toBe('python');
+    expect(aiBody.question_type).toBe('basic_coding');
+    expect(Array.isArray(aiBody.completed_topics)).toBe(true);
+    expect(aiBody.completed_topics).not.toContain('Lists');
+    expect(aiBody.status).toBe('draft');
     expect(aiBody.assign_all).toBe(true);
+  });
+
+  it('renders Standard Examination (Camera Disabled) without requesting getUserMedia when camera proctoring is disabled for the student', async () => {
+    localStorage.setItem('bit_token', 'fake-stu-jwt');
+    localStorage.setItem('bit_role', 'student');
+    const mockGetUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: mockGetUserMedia },
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-11', student_code: 'BIT-0011', username: 'no_cam', email: 's11@example.com', full_name: 'Student Eleven', role: 'student' }),
+        });
+      }
+      if (url.includes('/student/exams/exam-nocam/instructions')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            exam_id: 'exam-nocam',
+            title: 'No-Cam Python Test',
+            course_name: 'Python Programming',
+            exam_date: '2026-12-26',
+            start_time: '09:00',
+            end_time: '23:00',
+            duration_minutes: 60,
+            total_marks: 20,
+            total_questions: 5,
+            require_camera_proctoring: false,
+            require_microphone: false,
+            require_fullscreen: true,
+            monitor_tab_switch: true,
+            status: 'scheduled',
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) });
+    }) as any;
+
+    renderWithRoute('/student/exams/exam-nocam');
+    expect(await screen.findByText(/Standard Examination \(Camera Disabled\)/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Enable Camera Preview/i })).not.toBeInTheDocument();
+    expect(mockGetUserMedia).not.toHaveBeenCalled();
   });
 });
