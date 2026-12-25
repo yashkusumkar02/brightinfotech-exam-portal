@@ -761,8 +761,8 @@ def start_or_resume_exam(
         if window_end_ist is not None:
             ist_remaining = max(0, int((window_end_ist - _current_ist_now()).total_seconds()))
             capped_secs = min(duration_secs, ist_remaining)
-            expires_at = min(start_now + timedelta(seconds=capped_secs), window_end_ist.astimezone(timezone.utc))
-            remaining_secs = min(capped_secs, max(0, int((expires_at - start_now).total_seconds())))
+            expires_at = start_now + timedelta(seconds=capped_secs)
+            remaining_secs = capped_secs
         else:
             expires_at = start_now + timedelta(seconds=duration_secs)
             remaining_secs = duration_secs

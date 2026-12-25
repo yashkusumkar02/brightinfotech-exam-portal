@@ -304,6 +304,11 @@ def build_curriculum_prompt_block(selected_topics: List[str] | None, *, language
         forbidden.append("nested loops")
     if not caps["allow_functions"]:
         forbidden.append("def functions / return statements")
+    if not caps["allow_strings"]:
+        forbidden.extend([
+            "string indexing/slicing (s[i], s[::-1])",
+            "string methods (.strip(), .rstrip(), .lower(), .upper(), .replace(), .join())",
+        ])
     if not caps["allow_lists"]:
         forbidden.append("lists ([]) and list methods")
     if not caps["allow_tuples"]:
@@ -334,10 +339,14 @@ def build_curriculum_prompt_block(selected_topics: List[str] | None, *, language
         forbidden.append("classes / OOP")
 
     input_rule = (
-        "MULTI-VALUE INPUT RULE (CRITICAL): Because .split()/lists are NOT taught yet, NEVER put multiple numbers on one line (like '4 9 2'). "
-        "Instead, give ONE value per line (e.g. '4\\n9\\n2') so beginners read inputs simply with separate int(input()) lines."
-        if not caps["allow_split"]
-        else "For numeric lists/collections, use clean space-separated stdin lines (never raw bracket literals like '[1, 2]')."
+        "INPUT READING RULE (CRITICAL): Always read stdin using simple input(), int(input()), or float(input()) ONLY. "
+        "NEVER use import sys, sys.stdin, or sys.stdin.readline().\n"
+        + (
+            "MULTI-VALUE INPUT RULE (CRITICAL): Because .split()/lists are NOT taught yet, NEVER put multiple numbers on one line (like '4 9 2'). "
+            "Instead, give ONE value per line (e.g. '4\\n9\\n2') so beginners read inputs simply with separate int(input()) lines."
+            if not caps["allow_split"]
+            else "For numeric lists/collections, use clean space-separated stdin lines (never raw bracket literals like '[1, 2]')."
+        )
     )
 
     return (
@@ -396,6 +405,14 @@ def validate_python_curriculum_ast(
         return False, "Uses nested loops, which were not marked as taught."
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name == "sys" or alias.name.startswith("sys.") for alias in node.names):
+            return False, "Uses 'import sys' / sys.stdin; use simple input() instead for beginner compatibility."
+        if isinstance(node, ast.ImportFrom) and (node.module or "") == "sys":
+            return False, "Uses 'from sys import ...'; use simple input() instead for beginner compatibility."
+        if isinstance(node, ast.Subscript) and not (
+            caps["allow_strings"] or caps["allow_lists"] or caps["allow_tuples"] or caps["allow_dicts"]
+        ):
+            return False, "Uses indexing/slicing (x[i] or x[::-1]), which requires Strings/Lists not marked as taught."
         if isinstance(node, ast.ClassDef) and not caps["allow_oop"]:
             return False, "Uses OOP class definition, which was not marked as taught."
         if isinstance(node, ast.Try) and not caps["allow_exception_handling"]:
@@ -427,8 +444,37 @@ def validate_python_curriculum_ast(
         ):
             return False, "Uses tuples, which were not marked as taught."
         if isinstance(node, ast.Attribute):
+            if node.attr in ("stdin", "readline", "readlines"):
+                return False, f"Uses sys.stdin/.{node.attr}(); use simple input() instead for students."
             if node.attr in ("split", "rsplit", "splitlines") and not caps["allow_split"]:
                 return False, f"Uses .{node.attr}(), which was not marked as taught."
+            if (
+                node.attr
+                in (
+                    "strip",
+                    "rstrip",
+                    "lstrip",
+                    "lower",
+                    "upper",
+                    "title",
+                    "capitalize",
+                    "swapcase",
+                    "replace",
+                    "find",
+                    "rfind",
+                    "index",
+                    "startswith",
+                    "endswith",
+                    "join",
+                    "count",
+                    "isalpha",
+                    "isdigit",
+                    "isalnum",
+                )
+                and not caps["allow_strings"]
+                and not caps["allow_lists"]
+            ):
+                return False, f"Uses string method .{node.attr}(), which requires Strings to be taught."
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id == "map" and not caps["allow_map"]:
                 return False, "Uses map(), which was not marked as taught."

@@ -325,7 +325,8 @@ def _build_system_prompt() -> str:
         "NEVER tag trivial 1-step questions (like counting range(3) prints or positive/negative checks) as medium/hard. "
         "For every coding question: set 'starter_code' strictly to '# Write your code here\\n' (NEVER include any "
         "solution logic in starter_code), and ensure 'reference_solution' is a complete standalone Python 3 script "
-        "reading stdin using input()/sys.stdin and printing via print() at top level."
+        "reading stdin using input() (e.g. input(), int(input()), float(input())) and printing via print() at top level. "
+        "NEVER use import sys, sys.stdin, or sys.stdin.readline() in reference_solution."
     )
 
 
@@ -464,12 +465,16 @@ def _build_user_prompt(
             "- output_based (Output Prediction): multi-line valid Python 'code_snippet' with genuine print() tracing (not simple string repeat or range(3)), 4 distinct possible outputs in 'options', exact match in 'correct_answer', concise 'explanation'.\n"
         )
     if req.coding_count > 0 or len(active_type_names) != 1:
-        active_rule_lines.append(
-            f"- coding (Programming): {'clear, straightforward beginner problem' if is_beginner_mode else 'non-trivial problem statement'} requiring stdin input and stdout output, clear line-by-line 'input_description' (e.g. 'Line 1: space-separated integers for Tuple/Set A\\nLine 2: ...'), 'output_description', 'constraints', 'starter_code' set strictly to '# Write your code here\\n' (NEVER put solution code in starter_code), complete runnable top-level 'reference_solution' reading raw stdin with {'input()' if is_beginner_mode else 'input()/sys.stdin'} and printing result with print() (NEVER use eval() or ast.literal_eval()), >=2 'public_test_cases', >=2 'hidden_test_cases' with raw stdin 'input' and exact stdout 'expected_output' matching reference_solution, options=[].\n"
+        has_container_topic = any(
+            k in topics_str.lower() for k in ("list", "tuple", "set", "dict", "split", "full")
         )
         active_rule_lines.append(
-            "- coding STDIN/STDOUT FORMAT (CRITICAL for Lists, Tuples, Sets, Dictionaries): NEVER put Python container brackets/literals like '[1, 2, 3]', '(1, 2, 3)', '{1, 2, 3}', or \"{'a': 1}\" in test-case 'input'! Always pass clean plain stdin: space-separated items on a line (e.g. '10 20 30 20' for a tuple/set/list, or Line 1 + Line 2 for two sets/tuples), and for dictionaries pass count N on Line 1 followed by N lines of 'key value' pairs. Construct the tuple/set/dict inside Python from input().split(). For Set/Dictionary outputs, always sort output deterministically (e.g. ' '.join(map(str, sorted(res))) or sorted 'key: value' lines) — NEVER print an unordered raw Python set like '{1, 2}'.\n"
+            f"- coding (Programming): {'clear, straightforward beginner problem' if is_beginner_mode else 'non-trivial problem statement'} requiring stdin input and stdout output, clear line-by-line 'input_description' (e.g. 'Line 1: first integer\\nLine 2: second integer'), 'output_description', 'constraints', 'starter_code' set strictly to '# Write your code here\\n' (NEVER put solution code in starter_code), complete runnable top-level 'reference_solution' reading raw stdin cleanly with input() / int(input()) (NEVER use import sys, sys.stdin.readline(), eval(), or ast.literal_eval()) and printing result with print(), >=2 'public_test_cases', >=2 'hidden_test_cases' with raw stdin 'input' and exact stdout 'expected_output' matching reference_solution, options=[].\n"
         )
+        if has_container_topic:
+            active_rule_lines.append(
+                "- coding STDIN/STDOUT FORMAT (CRITICAL for Lists, Tuples, Sets, Dictionaries): NEVER put Python container brackets/literals like '[1, 2, 3]', '(1, 2, 3)', '{1, 2, 3}', or \"{'a': 1}\" in test-case 'input'! Always pass clean plain stdin: space-separated items on a line (e.g. '10 20 30 20' for a tuple/set/list, or Line 1 + Line 2 for two sets/tuples), and for dictionaries pass count N on Line 1 followed by N lines of 'key value' pairs. Construct the tuple/set/dict inside Python from input().split(). For Set/Dictionary outputs, always sort output deterministically (e.g. ' '.join(map(str, sorted(res))) or sorted 'key: value' lines) — NEVER print an unordered raw Python set like '{1, 2}'.\n"
+            )
 
     return (
         f"Generate {total_q} genuinely distinct questions for {req.course_name} (Seed:{seed_hint or 'd'}). "

@@ -478,3 +478,43 @@ def test_eleven_students_ten_proctored_one_non_proctored_runtime_isolation():
     )
     assert rev.status_code == 200
     assert rev.json()["review_status"] == "confirmed"
+
+
+def test_curriculum_blocks_sys_stdin_and_untaught_string_indexing_methods():
+    from app.ai.curriculum import validate_python_curriculum_ast
+
+    selected = [
+        "Print Statements",
+        "Variables",
+        "Data Types",
+        "Type Casting",
+        "Input and Output",
+        "Operators",
+        "if",
+        "if-else",
+        "for loop",
+        "range()",
+    ]
+    ok_sys, err_sys = validate_python_curriculum_ast(
+        "import sys\nn = int(sys.stdin.readline())\nprint(n)\n",
+        selected,
+    )
+    assert ok_sys is False and "input()" in (err_sys or "")
+
+    ok_idx, err_idx = validate_python_curriculum_ast(
+        "s = input()\nrev = ''\nfor i in range(len(s) - 1, -1, -1):\n    rev += s[i]\nprint(rev)\n",
+        selected,
+    )
+    assert ok_idx is False and "Strings" in (err_idx or "")
+
+    ok_strip, err_strip = validate_python_curriculum_ast(
+        "s = input().rstrip('\\n')\nprint(s)\n",
+        selected,
+    )
+    assert ok_strip is False and "Strings" in (err_strip or "")
+
+    ok_clean, err_clean = validate_python_curriculum_ast(
+        "n = int(input())\nfor i in range(n):\n    print('Hello')\n",
+        selected,
+    )
+    assert ok_clean is True and err_clean is None
