@@ -1173,7 +1173,7 @@ export const StudentExamRoomPage: React.FC = () => {
       <header className="h-14 bg-navy-950 text-white px-4 flex items-center justify-between border-b border-white/10 relative z-20">
         <div className="flex items-center gap-3 min-w-0">
           <span className="font-bold text-sm truncate">{session.exam_title}</span>
-          <span className="hidden md:inline text-xs text-indigo-300">BrightInfoTech Proctored Exam</span>
+          <span className="hidden md:inline text-xs text-orange-300">DRISHTI Proctored Examination</span>
         </div>
         <div className="flex items-center gap-3">
           <button

@@ -17,7 +17,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    APP_NAME: str = "BrightInfoTech Python Examination Portal"
+    APP_NAME: str = "DRISHTI – Interactive Coding & Learning Platform"
     APP_ENV: str = "development"
     APP_TIMEZONE: str = "Asia/Kolkata"
     DEBUG: bool = False

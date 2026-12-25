@@ -1,9 +1,13 @@
 import React from 'react';
-import { Loader2 } from 'lucide-react';
 
-export const LoadingSpinner: React.FC<{ label?: string }> = ({ label = 'Loading...' }) => (
-  <div className="flex flex-col items-center justify-center py-12 text-slate-500 dark:text-slate-400">
-    <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mb-2" />
-    <span className="text-sm font-medium">{label}</span>
+export const LoadingSpinner: React.FC<{ label?: string }> = ({ label = 'Loading DRISHTI...' }) => (
+  <div className="flex flex-col items-center justify-center py-16 gap-3">
+    <div className="h-9 w-9 animate-spin rounded-full border-[3px] border-[#F06418] border-t-transparent" />
+    <div className="text-center space-y-0.5">
+      <p className="text-sm font-medium text-neutral-600 dark:text-neutral-300">{label}</p>
+      <p className="text-[11px] text-neutral-400 dark:text-neutral-500">
+        DRISHTI (दृष्टि) – Interactive Coding &amp; Learning Platform
+      </p>
+    </div>
   </div>
 );

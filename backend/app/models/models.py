@@ -624,7 +624,7 @@ class InstituteSettings(Base):
     __tablename__ = "institute_settings"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    institute_name: Mapped[str] = mapped_column(String(255), default="BrightInfoTech", nullable=False)
+    institute_name: Mapped[str] = mapped_column(String(255), default="DRISHTI", nullable=False)
     logo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     default_ai_provider: Mapped[str] = mapped_column(String(50), default="groq", nullable=False)
@@ -657,3 +657,197 @@ class InstituteSettings(Base):
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class VisualizationTemplate(Base):
+    """Curated beginner-to-intermediate Python example templates for the Code Visualizer."""
+
+    __tablename__ = "visualization_templates"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    difficulty: Mapped[str] = mapped_column(String(20), default="beginner", nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    code_content: Mapped[str] = mapped_column(Text, nullable=False)
+    default_stdin: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    concepts: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class VisualizationSession(Base):
+    """Recorded Python execution-visualization session (summary + concept tags, bounded preview)."""
+
+    __tablename__ = "visualization_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    student_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=True, index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    template_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("visualization_templates.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), default="Custom Python Program", nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_code_preview: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    concept_tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="completed", nullable=False)
+    error_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    total_steps: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    execution_time_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class VisualizationExecutionStep(Base):
+    """Persisted trace step snapshot for a visualization session."""
+
+    __tablename__ = "visualization_execution_steps"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("visualization_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    function_name: Mapped[str] = mapped_column(String(120), default="<module>", nullable=False)
+    variables_snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    call_stack: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    stdout_snapshot: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class VisualizationActivity(Base):
+    """Concept-level analytics activity log for Code Visualization tracking."""
+
+    __tablename__ = "visualization_activity"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    student_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=True, index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("visualization_sessions.id", ondelete="CASCADE"), nullable=True)
+    concept: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    event_action: Mapped[str] = mapped_column(String(40), default="run", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PracticeQuestion(Base):
+    """Independent coding practice question published by instructors for Practice Arena."""
+
+    __tablename__ = "practice_questions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    language: Mapped[str] = mapped_column(String(40), default="python", nullable=False)
+    topic: Mapped[str] = mapped_column(String(100), default="Variables", nullable=False, index=True)
+    difficulty: Mapped[str] = mapped_column(String(20), default="easy", nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    input_format: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    output_format: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    constraints: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_input: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    starter_code: Mapped[str] = mapped_column(Text, default="# Write your Python solution here\n", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="draft", nullable=False, index=True)
+    execution_timeout_sec: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    memory_limit_mb: Mapped[int] = mapped_column(Integer, default=128, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    assignments: Mapped[list["PracticeAssignment"]] = relationship("PracticeAssignment", back_populates="question", cascade="all, delete-orphan")
+    test_cases: Mapped[list["PracticeTestCase"]] = relationship("PracticeTestCase", back_populates="question", cascade="all, delete-orphan", order_by="PracticeTestCase.sort_order")
+    hints: Mapped[list["PracticeHint"]] = relationship("PracticeHint", back_populates="question", cascade="all, delete-orphan", order_by="PracticeHint.hint_order")
+    attempts: Mapped[list["PracticeAttempt"]] = relationship("PracticeAttempt", back_populates="question", cascade="all, delete-orphan")
+    submissions: Mapped[list["PracticeSubmission"]] = relationship("PracticeSubmission", back_populates="question", cascade="all, delete-orphan")
+
+
+class PracticeAssignment(Base):
+    """Assigns a practice question to all students, a specific batch, or selected individual students."""
+
+    __tablename__ = "practice_assignments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    assignment_scope: Mapped[str] = mapped_column(String(20), default="batch", nullable=False)  # all | batch | student
+    batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=True, index=True)
+    student_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=True, index=True)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="assignments")
+
+
+class PracticeTestCase(Base):
+    """Public or hidden test case attached to a practice question."""
+
+    __tablename__ = "practice_test_cases"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    input_data: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expected_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="test_cases")
+
+
+class PracticeHint(Base):
+    """Progressive hint attached to a practice question."""
+
+    __tablename__ = "practice_hints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    hint_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    hint_text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="hints")
+
+
+class PracticeAttempt(Base):
+    """Tracks individual student practice progress and hint usage separately from exams."""
+
+    __tablename__ = "practice_attempts"
+    __table_args__ = (UniqueConstraint("question_id", "student_id", name="uq_practice_attempt_question_student"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(30), default="not_started", nullable=False)  # not_started | in_progress | completed
+    last_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    attempts_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hints_revealed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    best_passed_tests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_execution_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="attempts")
+    submissions: Mapped[list["PracticeSubmission"]] = relationship("PracticeSubmission", back_populates="attempt")
+
+
+class PracticeSubmission(Base):
+    """Individual student code submission snapshot in Practice Arena."""
+
+    __tablename__ = "practice_submissions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("practice_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    attempt_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("practice_attempts.id", ondelete="SET NULL"), nullable=True)
+    language: Mapped[str] = mapped_column(String(40), default="python", nullable=False)
+    submitted_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    submission_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    passed_test_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_test_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    execution_time_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    test_results: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+    question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="submissions")
+    attempt: Mapped["PracticeAttempt | None"] = relationship("PracticeAttempt", back_populates="submissions")

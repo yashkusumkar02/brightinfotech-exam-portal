@@ -1,5 +1,6 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoadingSpinner } from './components/LoadingSpinner';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -13,13 +14,23 @@ import { AdminBatchesPage } from './admin/AdminBatchesPage';
 import { AdminExamReportsPage } from './admin/AdminExamReportsPage';
 import { AdminExamsPage } from './admin/AdminExamsPage';
 import { AdminOverviewPage } from './admin/AdminOverviewPage';
+import { AdminPracticePage } from './admin/AdminPracticePage';
+import { AdminQuestionBankPage } from './admin/AdminQuestionBankPage';
 import { AdminResultsPage } from './admin/AdminResultsPage';
 import { AdminSettingsPage } from './admin/AdminSettingsPage';
 import { AdminStudentsPage } from './admin/AdminStudentsPage';
+import { AdminVisualizerAnalyticsPage } from './admin/AdminVisualizerAnalyticsPage';
 import { StudentExamPrecheckPage } from './exam/StudentExamPrecheckPage';
 import { StudentExamRoomPage } from './exam/StudentExamRoomPage';
+import { CodeVisualizerPage } from './student/CodeVisualizerPage';
 import { StudentDashboardPage } from './student/StudentDashboardPage';
+import { StudentExamsPage } from './student/StudentExamsPage';
+import { StudentPracticeArenaPage } from './student/StudentPracticeArenaPage';
+import { StudentPracticeWorkspacePage } from './student/StudentPracticeWorkspacePage';
+import { StudentProfilePage } from './student/StudentProfilePage';
+import { StudentResourcesPage } from './student/StudentResourcesPage';
 import { StudentResultDetailPage } from './student/StudentResultDetailPage';
+import { StudentResultsListPage } from './student/StudentResultsListPage';
 import { UserRole } from './types';
 
 const RequireRole: React.FC<{ requiredRole: UserRole; children: React.ReactElement }> = ({
@@ -53,7 +64,10 @@ export const AppRoutes: React.FC = () => (
       <Route path="overview" element={<AdminOverviewPage />} />
       <Route path="students" element={<AdminStudentsPage />} />
       <Route path="batches" element={<AdminBatchesPage />} />
+      <Route path="visualizer-analytics" element={<AdminVisualizerAnalyticsPage />} />
+      <Route path="practice" element={<AdminPracticePage />} />
       <Route path="exams" element={<AdminExamsPage />} />
+      <Route path="questions" element={<AdminQuestionBankPage />} />
       <Route path="archived-exams" element={<AdminArchivedExamsPage />} />
       <Route path="reports" element={<AdminExamReportsPage />} />
       <Route path="results" element={<AdminResultsPage />} />
@@ -72,8 +86,15 @@ export const AppRoutes: React.FC = () => (
     >
       <Route index element={<Navigate to="dashboard" replace />} />
       <Route path="dashboard" element={<StudentDashboardPage />} />
+      <Route path="visualizer" element={<CodeVisualizerPage />} />
+      <Route path="practice" element={<StudentPracticeArenaPage />} />
+      <Route path="practice/:questionId" element={<StudentPracticeWorkspacePage />} />
+      <Route path="exams" element={<StudentExamsPage />} />
       <Route path="exams/:examId" element={<StudentExamPrecheckPage />} />
+      <Route path="results" element={<StudentResultsListPage />} />
       <Route path="results/:attemptId" element={<StudentResultDetailPage />} />
+      <Route path="resources" element={<StudentResourcesPage />} />
+      <Route path="profile" element={<StudentProfilePage />} />
     </Route>
 
     {/* Distraction-free Exam Room */}
@@ -91,15 +112,17 @@ export const AppRoutes: React.FC = () => (
 );
 
 export const App: React.FC = () => (
-  <ThemeProvider>
-    <ToastProvider>
-      <AuthProvider>
-        <BrowserRouter>
-          <AppRoutes />
-        </BrowserRouter>
-      </AuthProvider>
-    </ToastProvider>
-  </ThemeProvider>
+  <ErrorBoundary>
+    <ThemeProvider>
+      <ToastProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <AppRoutes />
+          </BrowserRouter>
+        </AuthProvider>
+      </ToastProvider>
+    </ThemeProvider>
+  </ErrorBoundary>
 );
 
 export default App;

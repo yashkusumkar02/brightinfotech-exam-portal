@@ -30,9 +30,10 @@ def get_public_branding(db: Session = Depends(get_db)):
     """Return non-sensitive institute branding for login screens."""
     settings = db.query(InstituteSettings).first()
     return {
-        "institute_name": settings.institute_name if settings else "BrightInfoTech",
+        "institute_name": settings.institute_name if settings else "DRISHTI",
         "logo_url": settings.logo_url if settings else None,
-        "product_name": "Python Examination Portal",
+        "product_name": "Interactive Coding & Learning Platform",
+        "tagline": "Learn to Code. Visualize Logic. Practice. Master Programming.",
     }
 
 

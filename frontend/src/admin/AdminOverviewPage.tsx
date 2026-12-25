@@ -91,7 +91,7 @@ export const AdminOverviewPage: React.FC = () => {
       .finally(() => setLoading(false));
   }, [showToast]);
 
-  if (loading) return <LoadingSpinner label="Loading BrightInfoTech overview..." />;
+  if (loading) return <LoadingSpinner label="Loading DRISHTI overview..." />;
   if (!data) return null;
 
   const cards = [
@@ -122,7 +122,7 @@ export const AdminOverviewPage: React.FC = () => {
       <div>
         <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Admin Overview</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          On-demand AI examination platform metrics, email delivery health, and batch outcomes.
+          Unified DRISHTI platform metrics across Code Visualizer, Practice Arena, batches, and scheduled examinations.
         </p>
       </div>
 
@@ -160,14 +160,14 @@ export const AdminOverviewPage: React.FC = () => {
               {data.performance_chart.map((item, idx) => (
                 <div key={idx}>
                   <div className="flex justify-between text-xs font-medium mb-1">
-                    <span className="text-slate-700 dark:text-slate-200 truncate pr-2">{item.exam_title}</span>
-                    <span className="text-indigo-600 dark:text-indigo-400">
+                    <span className="text-neutral-700 truncate pr-2">{item.exam_title}</span>
+                    <span className="text-orange-600">
                       {item.avg_percentage}% ({item.submissions} submissions)
                     </span>
                   </div>
-                  <div className="w-full h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div className="w-full h-3 rounded-full bg-neutral-100 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-navy-800 to-indigo-500 transition-all duration-500"
+                      className="h-full rounded-full bg-orange-600 transition-all duration-500"
                       style={{ width: `${Math.min(100, Math.max(4, item.avg_percentage))}%` }}
                     />
                   </div>
@@ -258,6 +258,17 @@ export const AdminOverviewPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* DRISHTI Platform Learning Telemetry Summary */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-neutral-200 dark:border-slate-800 p-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <span className="text-xs font-semibold uppercase tracking-wider text-orange-600">DRISHTI • Interactive Coding &amp; Learning Platform</span>
+          <h2 className="text-base font-bold text-neutral-900 dark:text-white mt-0.5">Code Visualizer, Practice Arena &amp; Examination Activity</h2>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
+            Total Visualization Sessions: <strong className="text-neutral-900 dark:text-white">{(data.metrics as any).total_visualization_sessions ?? 0}</strong> • Active Students Using Visualizer: <strong className="text-orange-600">{(data.metrics as any).active_visualizer_students ?? 0}</strong>
+          </p>
+        </div>
+      </div>
     </div>
   );
 };

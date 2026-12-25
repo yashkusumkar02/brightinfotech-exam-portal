@@ -26,6 +26,7 @@ from app.models.models import (
     ResultReport,
     SecurityAuditLog,
     Student,
+    VisualizationSession,
 )
 from app.schemas.schemas import (
     AIProviderConfigUpdate,
@@ -162,6 +163,8 @@ def get_admin_overview(
     ai_queue = get_ai_concurrency_stats()
 
     recent_sec = db.query(SecurityAuditLog).order_by(SecurityAuditLog.created_at.desc()).limit(10).all()
+    total_viz_sessions = db.query(func.count(VisualizationSession.id)).scalar() or 0
+    active_viz_students = db.query(func.count(func.distinct(VisualizationSession.student_id))).scalar() or 0
 
     return {
         "metrics": {
@@ -181,6 +184,8 @@ def get_admin_overview(
             "failed_invitations": failed_invitations,
             "average_score": avg_score,
             "pass_percentage": pass_pct,
+            "total_visualization_sessions": total_viz_sessions,
+            "active_visualizer_students": active_viz_students,
         },
         "ai_health": {
             "recent_runs": len(recent_ai_logs),
@@ -242,6 +247,57 @@ def list_students(
         )
     students = query.order_by(Student.created_at.desc()).all()
     return [_serialize_student(s) for s in students]
+
+
+@router.get("/students/directory")
+def get_batch_wise_student_directory(
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return batch summary cards + enriched student directory items (performance & visualizer counts)."""
+    batches = db.query(Batch).order_by(Batch.created_at.desc()).all()
+    students = db.query(Student).order_by(Student.created_at.desc()).all()
+    reports = db.query(ResultReport).all()
+    viz_sessions = db.query(VisualizationSession).all()
+
+    reports_by_student: dict = {}
+    for r in reports:
+        reports_by_student.setdefault(r.student_id, []).append(r)
+
+    viz_by_student: dict = {}
+    for vs in viz_sessions:
+        if vs.student_id:
+            viz_by_student[vs.student_id] = viz_by_student.get(vs.student_id, 0) + 1
+
+    student_map = {s.id: s for s in students}
+    batch_cards = []
+    for b in batches:
+        linked_students = [student_map[lk.student_id] for lk in b.student_links if lk.student_id in student_map]
+        active_cnt = sum(1 for s in linked_students if s.is_active)
+        inactive_cnt = len(linked_students) - active_cnt
+        batch_cards.append({
+            "id": b.id,
+            "name": b.name,
+            "course_name": b.course_name,
+            "description": b.description,
+            "is_active": b.is_active,
+            "total_students": len(linked_students),
+            "active_students": active_cnt,
+            "inactive_students": inactive_cnt,
+            "created_at": b.created_at,
+        })
+
+    student_items = []
+    for s in students:
+        s_reports = reports_by_student.get(s.id, [])
+        avg_pct = round(sum(r.percentage for r in s_reports) / len(s_reports), 1) if s_reports else 0.0
+        base = _serialize_student(s).model_dump()
+        base["exams_completed"] = len(s_reports)
+        base["average_score"] = avg_pct
+        base["visualization_sessions"] = viz_by_student.get(s.id, 0)
+        student_items.append(base)
+
+    return {"batches": batch_cards, "students": student_items}
 
 
 @router.post("/students", response_model=StudentCreateResponse, status_code=status.HTTP_201_CREATED)
@@ -371,7 +427,33 @@ def get_student_history(
             "started_at": att.started_at,
             "submitted_at": att.submitted_at,
         })
-    return {"student": _serialize_student(student), "history": history}
+
+    viz_sessions = (
+        db.query(VisualizationSession)
+        .filter(VisualizationSession.student_id == student_id)
+        .order_by(VisualizationSession.created_at.desc())
+        .limit(15)
+        .all()
+    )
+    viz_items = [
+        {
+            "id": v.id,
+            "title": v.title,
+            "concept_tags": v.concept_tags or [],
+            "status": v.status,
+            "error_type": v.error_type,
+            "total_steps": v.total_steps,
+            "execution_time_ms": v.execution_time_ms,
+            "created_at": v.created_at,
+        }
+        for v in viz_sessions
+    ]
+    return {
+        "student": _serialize_student(student),
+        "history": history,
+        "visualization_sessions": viz_items,
+        "visualization_count": len(viz_items),
+    }
 
 
 @router.post("/students/import-csv")
@@ -535,6 +617,13 @@ def get_batch_performance(
     reports = db.query(ResultReport).filter(ResultReport.student_id.in_(student_ids)).all() if student_ids else []
     avg_pct = round(sum(r.percentage for r in reports) / len(reports), 2) if reports else 0.0
     pass_rate = round((sum(1 for r in reports if r.passed) / len(reports)) * 100.0, 2) if reports else 0.0
+    viz_rows = (
+        db.query(VisualizationSession)
+        .filter(VisualizationSession.student_id.in_(student_ids))
+        .all()
+        if student_ids
+        else []
+    )
     return {
         "batch_id": batch.id,
         "batch_name": batch.name,
@@ -542,7 +631,37 @@ def get_batch_performance(
         "total_submissions": len(reports),
         "average_percentage": avg_pct,
         "pass_rate": pass_rate,
+        "visualization_sessions": len(viz_rows),
+        "active_visualizer_students": len({v.student_id for v in viz_rows if v.student_id}),
     }
+
+
+@router.post("/batches/{batch_id}/students")
+def assign_or_move_batch_students(
+    batch_id: str,
+    payload: dict = Body(...),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign students to a batch, optionally removing them from other batches when move=True."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+    student_ids = [str(sid) for sid in (payload.get("student_ids") or []) if sid]
+    move_exclusive = bool(payload.get("move", False))
+    updated = 0
+    for sid in student_ids:
+        stu = db.query(Student).filter(Student.id == sid).first()
+        if not stu:
+            continue
+        if move_exclusive:
+            db.query(BatchStudent).filter(BatchStudent.student_id == sid).delete()
+        exists = db.query(BatchStudent).filter(BatchStudent.batch_id == batch.id, BatchStudent.student_id == sid).first()
+        if not exists:
+            db.add(BatchStudent(batch_id=batch.id, student_id=sid))
+        updated += 1
+    db.commit()
+    return {"ok": True, "batch_id": batch.id, "updated_students": updated}
 
 
 # --- Admin Settings ---

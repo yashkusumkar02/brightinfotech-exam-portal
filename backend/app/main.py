@@ -9,7 +9,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin_exams, admin_management, admin_questions, auth, student_exam
+from app.api import admin_exams, admin_management, admin_questions, auth, practice, student_exam, visualizer
+from app.api.visualizer import seed_default_visualization_templates
 from app.core.config import get_settings
 from app.core.database import SessionLocal, init_db
 from app.models.models import Admin, ExamGenerationJob, ExamGenerationLog, InstituteSettings, QuestionBank
@@ -31,6 +32,7 @@ def bootstrap_initial_data() -> None:
             db.add(InstituteSettings(default_email_provider="manual"))
             db.commit()
         ensure_default_ai_providers(db)
+        seed_default_visualization_templates(db)
 
         if settings.INITIAL_ADMIN_EMAIL and settings.INITIAL_ADMIN_PASSWORD:
             email = settings.INITIAL_ADMIN_EMAIL.strip().lower()
@@ -139,3 +141,5 @@ app.include_router(admin_management.router, prefix="/api/v1")
 app.include_router(admin_questions.router, prefix="/api/v1")
 app.include_router(admin_exams.router, prefix="/api/v1")
 app.include_router(student_exam.router, prefix="/api/v1")
+app.include_router(visualizer.router, prefix="/api/v1")
+app.include_router(practice.router, prefix="/api/v1")

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { BatchAssignButton } from './BatchAssignButton';
 import { BarChart2, Edit3, Layers, Plus, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LoadingSpinner } from '../components/LoadingSpinner';
@@ -150,6 +151,7 @@ export const AdminBatchesPage: React.FC = () => {
                   <button onClick={() => openEdit(b)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600">
                     <Edit3 className="w-4 h-4" />
                   </button>
+                  <BatchAssignButton batch={b} onAssigned={loadBatches} />
                   <button onClick={() => setDeleteTarget(b)} className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600">
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -223,6 +225,16 @@ export const AdminBatchesPage: React.FC = () => {
             <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950">
               <div className="text-xs text-emerald-600">Pass Rate</div>
               <div className="text-xl font-bold">{perf.pass_rate}%</div>
+            </div>
+            <div className="col-span-2 p-3 rounded-xl bg-orange-50 border border-orange-200 flex items-center justify-between">
+              <div>
+                <div className="text-xs text-orange-700 font-medium">Code Visualizer Runs</div>
+                <div className="text-lg font-bold text-neutral-900">{(perf as any).visualization_sessions ?? 0}</div>
+              </div>
+              <div className="text-right">
+                <div className="text-xs text-neutral-500">Active Visualizer Students</div>
+                <div className="text-lg font-bold text-orange-600">{(perf as any).active_visualizer_students ?? 0}</div>
+              </div>
             </div>
           </div>
         )}

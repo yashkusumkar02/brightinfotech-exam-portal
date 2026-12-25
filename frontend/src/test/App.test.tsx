@@ -288,7 +288,7 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     expect(matched.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('removes Question Bank from Admin sidebar navigation and enforces 3 question types & IST window', async () => {
+  it('renders Question Bank in DRISHTI Admin sidebar and enforces 3 question types & IST window', async () => {
     localStorage.setItem('bit_token', 'fake-admin-jwt');
     localStorage.setItem('bit_role', 'admin');
 
@@ -312,7 +312,8 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
 
     renderWithRoute('/admin/exams');
     expect(await screen.findByText('Smart Pre-Generated Examinations')).toBeInTheDocument();
-    expect(screen.queryByText('Question Bank')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Question Bank').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Code Visualization Analytics').length).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(screen.getByRole('button', { name: /Create Smart Exam/i }));
     expect(await screen.findByText(/Create Smart Pre-Generated Examination/i)).toBeInTheDocument();
@@ -1437,5 +1438,563 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     expect(loadBtns).toHaveLength(2);
     fireEvent.click(loadBtns[1]);
     expect(stdinBox.value).toBe('10 20 30\n40 50');
+  });
+
+  it('renders complete DRISHTI branding with all three equal modules on Student and Admin Login', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({
+        institute_name: 'DRISHTI',
+        product_name: 'Interactive Coding & Learning Platform',
+        tagline: 'Learn to Code. Visualize Logic. Practice. Master Programming.',
+      }),
+    }) as any;
+
+    const studentView = renderWithRoute('/login');
+    expect(await screen.findByText('Student Sign In')).toBeInTheDocument();
+    expect(screen.getAllByText(/DRISHTI/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Learn to Code\. Visualize Logic\. Practice\. Master Programming\./i)).toBeInTheDocument();
+    expect(screen.getByText(/LEARN → VISUALIZE → PRACTICE → EXAMINE/i)).toBeInTheDocument();
+    expect(screen.getByText('Code Visualizer')).toBeInTheDocument();
+    expect(screen.getByText('Practice Arena')).toBeInTheDocument();
+    expect(screen.getByText('Examinations')).toBeInTheDocument();
+    studentView.unmount();
+
+    renderWithRoute('/admin/login');
+    expect(await screen.findByText('Admin Sign In')).toBeInTheDocument();
+    expect(screen.getByText('Instructor & Administrator Console')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Access Admin Dashboard/i })).toBeInTheDocument();
+    expect(screen.getByText('Code Visualizer')).toBeInTheDocument();
+    expect(screen.getByText('Practice Arena')).toBeInTheDocument();
+    expect(screen.getByText('Examinations')).toBeInTheDocument();
+  });
+
+  it('executes Code Visualizer trace and steps forward/backward through Variable Inspector', async () => {
+    localStorage.setItem('bit_token', 'fake-student-jwt');
+    localStorage.setItem('bit_role', 'student');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-v1', student_code: 'BIT-VIZ', full_name: 'Drishti Student' }),
+        });
+      }
+      if (url.includes('/student/visualizer/templates')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [
+            {
+              id: 'tpl-1',
+              slug: 'variables-arithmetic',
+              title: 'Variables & Arithmetic',
+              category: 'Fundamentals',
+              difficulty: 'beginner',
+              description: 'Track x and y',
+              code_content: 'x = 10\ny = 20\nprint(x + y)',
+              default_stdin: '',
+              concepts: ['variables'],
+            },
+          ],
+        });
+      }
+      if (url.includes('/student/visualizer/execute')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            session_id: 'vis-1',
+            status: 'completed',
+            error_type: null,
+            error_message: null,
+            error_line: null,
+            execution_time_ms: 14,
+            concepts: ['variables', 'io_output'],
+            source_lines: ['x = 10', 'y = 20', 'print(x + y)'],
+            stdout: '30',
+            total_steps: 2,
+            steps: [
+              {
+                step: 1,
+                line: 1,
+                event: 'line',
+                function: '<module>',
+                source_line: 'x = 10',
+                variables: { x: { type: 'int', value: 10, repr: '10' } },
+                created_vars: ['x'],
+                updated_vars: [],
+                changed_vars: ['x'],
+                removed_vars: [],
+                call_stack: [{ function: '<module>', line: 1, variables: { x: { type: 'int', value: 10, repr: '10' } } }],
+                loop_info: null,
+                condition_info: null,
+                stdout: '',
+              },
+              {
+                step: 2,
+                line: 3,
+                event: 'line',
+                function: '<module>',
+                source_line: 'print(x + y)',
+                variables: {
+                  x: { type: 'int', value: 10, repr: '10' },
+                  y: { type: 'int', value: 20, repr: '20' },
+                },
+                created_vars: ['y'],
+                updated_vars: [],
+                changed_vars: ['y'],
+                removed_vars: [],
+                call_stack: [{ function: '<module>', line: 3, variables: {} }],
+                loop_info: null,
+                condition_info: null,
+                stdout: '30\n',
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => [],
+      });
+    }) as any;
+
+    renderWithRoute('/student/visualizer');
+    expect(await screen.findByText('DRISHTI Interactive Python Code Visualizer')).toBeInTheDocument();
+    expect(screen.getAllByText('Code Visualizer').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Examinations').length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Run & Visualize/i }));
+    expect(await screen.findByText(/Step 1 of 2/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Next Step/i }));
+    expect(await screen.findByText(/Step 2 of 2/i)).toBeInTheDocument();
+    expect(screen.getByText('30')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Prev Step/i }));
+    expect(await screen.findByText(/Step 1 of 2/i)).toBeInTheDocument();
+  });
+
+  it('renders Batch-Wise Student Grid & Code Visualization Analytics for Admin', async () => {
+    localStorage.setItem('bit_token', 'fake-admin-jwt');
+    localStorage.setItem('bit_role', 'admin');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/admin/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'adm-1', email: 'admin@brightinfotech.com', full_name: 'Admin' }),
+        });
+      }
+      if (url.includes('/admin/students/directory')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            batches: [
+              {
+                id: 'b-alpha',
+                name: 'DRISHTI Alpha',
+                course_name: 'Python Core',
+                is_active: true,
+                total_students: 1,
+                active_students: 1,
+                inactive_students: 0,
+              },
+            ],
+            students: [
+              {
+                id: 'stu-1',
+                student_code: 'BIT-1001',
+                username: 'aarav',
+                email: 'aarav@example.com',
+                full_name: 'Aarav Sharma',
+                is_active: true,
+                batches: [{ id: 'b-alpha', name: 'DRISHTI Alpha' }],
+                created_at: new Date().toISOString(),
+                exams_completed: 2,
+                average_score: 88,
+                visualization_sessions: 7,
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes('/admin/visualizer/analytics')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            summary: {
+              total_sessions: 19,
+              active_students_using_visualizer: 6,
+              total_steps_traced: 420,
+              error_count: 2,
+              error_rate_pct: 10.5,
+            },
+            top_concepts: [{ concept: 'loops', count: 12 }],
+            top_templates: [{ template_id: 'tpl-1', title: 'For Loop Table', category: 'Control Flow', runs: 9 }],
+            error_breakdown: [{ error_type: 'ZeroDivisionError', count: 2 }],
+            batch_activity: [{ batch_id: 'b-alpha', batch_name: 'DRISHTI Alpha', total_students: 1, active_visualizer_students: 1, total_sessions: 19 }],
+            student_activity: [
+              {
+                student_id: 'stu-1',
+                full_name: 'Aarav Sharma',
+                student_code: 'BIT-1001',
+                batches: ['DRISHTI Alpha'],
+                total_sessions: 7,
+                total_steps_traced: 140,
+                error_sessions: 0,
+                top_concepts: ['loops'],
+              },
+            ],
+            daily_trend: [{ date: '2026-12-24', sessions: 5 }],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/admin/students');
+    expect(await screen.findByText('Aarav Sharma')).toBeInTheDocument();
+    expect(screen.getAllByText('DRISHTI Alpha').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: /View Students/i })).toBeInTheDocument();
+
+    renderWithRoute('/admin/visualizer-analytics');
+    expect(await screen.findByText('Total Visualizations')).toBeInTheDocument();
+    expect(screen.getByText('420')).toBeInTheDocument();
+  });
+
+  it('defaults Code Visualizer to Learn Mode, checks Quick Check quiz, and allows switching to Developer Mode', async () => {
+    localStorage.setItem('bit_token', 'fake-student-jwt');
+    localStorage.setItem('bit_role', 'student');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-learn', student_code: 'BIT-LRN', full_name: 'Beginner Student' }),
+        });
+      }
+      if (url.includes('/student/visualizer/templates')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [],
+        });
+      }
+      if (url.includes('/student/visualizer/execute')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            session_id: 'vis-learn-1',
+            status: 'completed',
+            execution_time_ms: 12,
+            concepts: ['variables', 'conditionals'],
+            source_lines: ['age = 18', 'if age >= 18:', '    print("Eligible")'],
+            stdout: 'Eligible\n',
+            total_steps: 2,
+            steps: [
+              {
+                step: 1,
+                line: 1,
+                event: 'line',
+                function: '<module>',
+                source_line: 'age = 18',
+                variables: {},
+                created_vars: [],
+                updated_vars: [],
+                changed_vars: [],
+                removed_vars: [],
+                call_stack: [{ function: '<module>', line: 1, variables: {} }],
+                stdout: '',
+              },
+              {
+                step: 2,
+                line: 2,
+                event: 'line',
+                function: '<module>',
+                source_line: 'if age >= 18:',
+                variables: { age: { type: 'int', value: 18, repr: '18' } },
+                created_vars: ['age'],
+                updated_vars: [],
+                changed_vars: ['age'],
+                removed_vars: [],
+                call_stack: [{ function: '<module>', line: 2, variables: { age: { type: 'int', value: 18, repr: '18' } } }],
+                condition_info: { expression: 'age >= 18', result: true, line: 2 },
+                stdout: '',
+              },
+            ],
+            teaching_steps: [
+              {
+                step: 1,
+                raw_step: 1,
+                line: 1,
+                event: 'line',
+                function: '<module>',
+                source_line: 'age = 18',
+                title: 'Creating Variable age',
+                concept_badge: 'Variables & Data Types',
+                what_line_means: 'Python creates a variable called age and stores 18 inside it.',
+                what_python_doing: 'Think of age as a labelled box holding 18.',
+                why_written: 'Variables let Python remember values.',
+                what_happens_after: 'Box age now contains 18.',
+                what_happens_next: 'Next, Python checks if age >= 18.',
+                real_world_example: 'Like putting 18 inside a labelled box.',
+                teacher_tip: 'Plain digits create an Integer.',
+                visual_model: { kind: 'variable_box', name: 'age', after: '18', friendly_type: 'Integer (Whole Number)', action: 'created' },
+                variable_changes: [{ name: 'age', before: null, after: '18', value: 18, type: 'int', friendly_type: 'Integer (Whole Number)', status: 'created' }],
+                globals: { age: { type: 'int', value: 18, repr: '18' } },
+                call_stack: [
+                  { frame_id: 'main', function: '<module>', call_signature: 'Main Block', line: 1, variables: { age: { type: 'int', value: 18, repr: '18' } } },
+                ],
+                stdout: '',
+                new_stdout: '',
+                checkpoint: {
+                  id: 'cp-1',
+                  question: 'Will age >= 18 evaluate to TRUE or FALSE?',
+                  options: ['TRUE', 'FALSE'],
+                  correct_index: 0,
+                  explanation: '18 >= 18 is TRUE!',
+                },
+              },
+              {
+                step: 2,
+                raw_step: 2,
+                line: 2,
+                event: 'call',
+                function: 'factorial',
+                active_frame_id: 'frame_1',
+                source_line: 'def factorial(x):',
+                title: 'Calling factorial(4)',
+                concept_badge: 'Functions',
+                what_line_means: 'Python calls factorial(4).',
+                what_python_doing: 'Creating local frame for factorial(4).',
+                why_written: 'Functions group reusable steps.',
+                what_happens_after: 'factorial(4) starts.',
+                what_happens_next: 'Checks x == 1.',
+                real_world_example: 'Like asking a helper.',
+                teacher_tip: 'Local variables stay private.',
+                visual_model: { kind: 'function_call', function_name: 'factorial', parameters: [{ name: 'x', value: '4' }], line: 2 },
+                variable_changes: [{ name: 'x', before: null, after: '4', value: 4, type: 'int', friendly_type: 'Integer (Whole Number)', status: 'created' }],
+                globals: { age: { type: 'int', value: 18, repr: '18' } },
+                call_stack: [
+                  { frame_id: 'main', function: '<module>', call_signature: 'Main Block', line: 2, variables: { age: { type: 'int', value: 18, repr: '18' } } },
+                  { frame_id: 'frame_1', caller_frame_id: 'main', function: 'factorial', call_signature: 'factorial(4)', line: 2, variables: { x: { type: 'int', value: 4, repr: '4' } } },
+                ],
+                calling: { from_frame_id: 'main', from_function: '<module>', to_frame_id: 'frame_1', to_signature: 'factorial(4)', call_args: [{ name: 'x', repr: '4' }] },
+                stdout: '',
+                new_stdout: '',
+                checkpoint: null,
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/student/visualizer');
+    expect(await screen.findByText(/Beginner Classroom Mode/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Run & Visualize/i }));
+    expect(await screen.findByText('Creating Variable age')).toBeInTheDocument();
+    expect(screen.getByText('Main Block')).toBeInTheDocument();
+    expect(screen.getByText('NEW BOX')).toBeInTheDocument();
+
+    // Quick Check interactive answer
+    fireEvent.click(screen.getByLabelText('TRUE'));
+    fireEvent.click(screen.getByRole('button', { name: /Check Answer/i }));
+    expect(await screen.findByText(/Great job! That is correct\./i)).toBeInTheDocument();
+
+    // Step forward to function call frame & step backward restoring previous snapshot
+    fireEvent.click(screen.getByRole('button', { name: /Next Step/i }));
+    expect(await screen.findByText('factorial(4)')).toBeInTheDocument();
+    expect(screen.getAllByText(/Calls factorial\(4\)/i).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Prev Step/i }));
+    expect(await screen.findByText('Creating Variable age')).toBeInTheDocument();
+
+    // Switch to Developer Mode
+    fireEvent.click(screen.getByRole('button', { name: /Developer Mode/i }));
+    expect(await screen.findByText(/Execution Event Log/i)).toBeInTheDocument();
+  });
+
+  it('renders Practice Management for Admin and Practice Arena + Coding Workspace for Student', async () => {
+    localStorage.setItem('bit_token', 'fake-student-jwt');
+    localStorage.setItem('bit_role', 'student');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-p1', student_code: 'BIT-PRAC', full_name: 'Practice Student' }),
+        });
+      }
+      if (url.includes('/student/practice/questions/pq-1/hints/reveal')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            hints_revealed: 1,
+            total_hints: 1,
+            revealed_hints: [{ hint_order: 1, hint_text: 'Use % 2' }],
+          }),
+        });
+      }
+      if (url.includes('/student/practice/questions/pq-1/submit')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            submission_id: 'sub-1',
+            submission_status: 'Accepted',
+            passed_test_cases: 2,
+            total_test_cases: 2,
+            execution_time_ms: 15,
+            completion_status: 'completed',
+            attempts_count: 1,
+            results: [],
+          }),
+        });
+      }
+      if (url.includes('/student/practice/questions/pq-1')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            question: {
+              id: 'pq-1',
+              title: 'Even or Odd',
+              language: 'python',
+              topic: 'Conditional Statements',
+              difficulty: 'easy',
+              description: 'Print Even or Odd.',
+              input_format: 'Single integer',
+              output_format: 'Even or Odd',
+              constraints: 'n >= 0',
+              example_input: '4',
+              example_output: 'Even',
+              explanation: '4 % 2 == 0',
+              starter_code: 'n = int(input())\n',
+              public_test_cases: [{ case_number: 1, input_data: '4', expected_output: 'Even' }],
+              total_test_cases: 2,
+              hidden_test_cases_count: 1,
+              total_hints: 1,
+              revealed_hints: [],
+            },
+            attempt: { status: 'not_started', saved_code: 'n = int(input())\n', attempts_count: 0, hints_revealed: 0, best_passed_tests: 0 },
+            submissions: [],
+          }),
+        });
+      }
+      if (url.includes('/student/practice/questions')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            summary: { total_assigned: 1, not_started: 1, in_progress: 0, completed: 0, total_submissions: 0 },
+            questions: [
+              {
+                id: 'pq-1',
+                title: 'Even or Odd',
+                language: 'python',
+                topic: 'Conditional Statements',
+                difficulty: 'easy',
+                short_description: 'Print Even or Odd.',
+                completion_status: 'not_started',
+                attempts_count: 0,
+                best_passed_tests: 0,
+                total_tests: 2,
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/student/practice');
+    expect(await screen.findByText('Even or Odd')).toBeInTheDocument();
+    expect(screen.getAllByText('Practice Arena').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: /Start Practice/i })).toBeInTheDocument();
+
+    renderWithRoute('/student/practice/pq-1');
+    expect(await screen.findByText('Problem Statement')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Reveal Hint 1/i }));
+    expect(await screen.findByText(/Use % 2/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Submit Solution/i }));
+    expect(await screen.findByText('Accepted')).toBeInTheDocument();
+  });
+
+  it('renders Exam-style Active Students & Batches assignment inside Admin Practice Management', async () => {
+    localStorage.setItem('bit_token', 'fake-admin-jwt');
+    localStorage.setItem('bit_role', 'admin');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/admin/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'adm-1', email: 'admin@brightinfotech.com', full_name: 'Admin' }),
+        });
+      }
+      if (url.includes('/admin/practice/questions')) {
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+      }
+      if (url.includes('/admin/batches')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [{ id: 'b1', name: 'Batch Alpha', course_name: 'Python', is_active: true, student_count: 1 }],
+        });
+      }
+      if (url.includes('/admin/students')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [
+            { id: 's1', student_code: 'BIT-01', username: 'active_stu', email: 'a@b.com', full_name: 'Active Student', is_active: true, batches: [{ id: 'b1', name: 'Batch Alpha' }], created_at: new Date().toISOString() },
+            { id: 's2', student_code: 'BIT-02', username: 'inactive_stu', email: 'i@b.com', full_name: 'Inactive Student', is_active: false, batches: [{ id: 'b1', name: 'Batch Alpha' }], created_at: new Date().toISOString() },
+          ],
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) });
+    }) as any;
+
+    renderWithRoute('/admin/practice');
+    expect((await screen.findAllByText('Practice Management')).length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByRole('button', { name: /Create Practice Question/i }));
+    expect(await screen.findByText(/Assign Active Students & Batches/i)).toBeInTheDocument();
+    expect(screen.getByText('Active Student')).toBeInTheDocument();
+    expect(screen.queryByText('Inactive Student')).not.toBeInTheDocument();
   });
 });
