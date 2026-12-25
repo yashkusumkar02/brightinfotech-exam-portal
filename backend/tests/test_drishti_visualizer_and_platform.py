@@ -190,7 +190,12 @@ def test_drishti_visualizer_end_to_end_analytics_directory_and_rbac():
     ana = ana_res.json()
     assert ana["summary"]["total_sessions"] >= 1
     assert ana["summary"]["active_students_using_visualizer"] >= 1
-    assert any(s["student_id"] == student_id for s in ana["student_activity"])
+    stu_row = next(s for s in ana["student_activity"] if s["student_id"] == student_id)
+    assert isinstance(stu_row["batches"], list)
+    assert stu_row["total_sessions"] >= 1
+    assert "total_steps_traced" in stu_row
+    assert "error_sessions" in stu_row
+    assert any(b["batch_id"] == batch1_id and "total_sessions" in b for b in ana["batch_activity"])
 
     ov_res = client.get("/api/v1/admin/overview", headers=admin_hdrs)
     assert ov_res.status_code == 200

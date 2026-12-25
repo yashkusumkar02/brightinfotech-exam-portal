@@ -482,6 +482,7 @@ def get_admin_visualizer_analytics(
 
     concept_counts: Counter = Counter()
     template_counts: Counter = Counter()
+    template_meta: dict[str, dict] = {}
     error_counts: Counter = Counter()
     batch_stats: dict = defaultdict(lambda: {"sessions": 0, "students": set()})
     student_stats: dict = defaultdict(lambda: {"sessions": 0, "errors": 0, "steps": 0, "last_at": None, "concepts": Counter()})
@@ -491,9 +492,22 @@ def get_admin_visualizer_analytics(
         for tag in sess.concept_tags or []:
             concept_counts[tag] += 1
         if sess.template_id and sess.template_id in templates:
-            template_counts[templates[sess.template_id].title] += 1
+            tpl = templates[sess.template_id]
+            tpl_key = tpl.id
+            template_counts[tpl_key] += 1
+            template_meta[tpl_key] = {
+                "template_id": tpl.id,
+                "title": tpl.title,
+                "category": tpl.category or "Python",
+            }
         elif sess.title and sess.title != "Custom Python Program":
-            template_counts[sess.title] += 1
+            tpl_key = f"custom:{sess.title}"
+            template_counts[tpl_key] += 1
+            template_meta[tpl_key] = {
+                "template_id": tpl_key,
+                "title": sess.title,
+                "category": "Custom Program",
+            }
 
         if sess.status != "completed":
             error_counts[sess.error_type or sess.status] += 1
@@ -539,9 +553,10 @@ def get_admin_visualizer_analytics(
             "course_name": b.course_name,
             "total_students": len(b.student_links),
             "active_visualizer_students": len(st_b["students"]),
+            "total_sessions": st_b["sessions"],
             "session_count": st_b["sessions"],
         })
-    batch_activity.sort(key=lambda x: x["session_count"], reverse=True)
+    batch_activity.sort(key=lambda x: x["total_sessions"], reverse=True)
 
     student_activity = []
     for sid, st_data in student_stats.items():
@@ -554,14 +569,19 @@ def get_admin_visualizer_analytics(
             "full_name": stu.full_name,
             "student_code": stu.student_code,
             "email": stu.email,
+            "batches": b_names,
             "batch_name": ", ".join(b_names) if b_names else "Unassigned",
+            "total_sessions": st_data["sessions"],
             "session_count": st_data["sessions"],
+            "total_steps_traced": st_data["steps"],
             "total_steps": st_data["steps"],
+            "error_sessions": st_data["errors"],
             "error_count": st_data["errors"],
+            "last_visualized_at": st_data["last_at"],
             "last_active_at": st_data["last_at"],
             "top_concepts": [k for k, _ in st_data["concepts"].most_common(4)],
         })
-    student_activity.sort(key=lambda x: x["session_count"], reverse=True)
+    student_activity.sort(key=lambda x: x["total_sessions"], reverse=True)
 
     return {
         "summary": {
@@ -572,7 +592,14 @@ def get_admin_visualizer_analytics(
             "error_rate_pct": error_rate_pct,
         },
         "top_concepts": [{"concept": k, "count": cnt} for k, cnt in concept_counts.most_common(12)],
-        "top_templates": [{"title": k, "count": cnt} for k, cnt in template_counts.most_common(10)],
+        "top_templates": [
+            {
+                **template_meta.get(k, {"template_id": k, "title": k, "category": "Python"}),
+                "runs": cnt,
+                "count": cnt,
+            }
+            for k, cnt in template_counts.most_common(10)
+        ],
         "error_breakdown": [{"error_type": k, "count": cnt} for k, cnt in error_counts.most_common(8)],
         "batch_activity": batch_activity,
         "student_activity": student_activity[:50],

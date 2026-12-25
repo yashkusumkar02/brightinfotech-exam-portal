@@ -5,55 +5,93 @@ import { useToast } from '../contexts/ToastContext';
 import { apiRequest } from '../services/api';
 
 interface VisualizerAnalyticsData {
-  summary: {
-    total_sessions: number;
-    active_students_using_visualizer: number;
-    total_steps_traced: number;
-    error_count: number;
-    error_rate_pct: number;
+  summary?: {
+    total_sessions?: number;
+    active_students_using_visualizer?: number;
+    total_steps_traced?: number;
+    error_count?: number;
+    error_rate_pct?: number;
   };
-  top_concepts: { concept: string; count: number }[];
-  top_templates: { template_id: string; title: string; category: string; runs: number }[];
-  error_breakdown: { error_type: string; count: number }[];
-  batch_activity: {
+  top_concepts?: { concept: string; count: number }[];
+  top_templates?: { template_id?: string; title: string; category?: string; runs?: number; count?: number }[];
+  error_breakdown?: { error_type: string; count: number }[];
+  batch_activity?: {
     batch_id: string;
     batch_name: string;
-    total_students: number;
-    active_visualizer_students: number;
-    total_sessions: number;
+    total_students?: number;
+    active_visualizer_students?: number;
+    total_sessions?: number;
+    session_count?: number;
   }[];
-  student_activity: {
+  student_activity?: {
     student_id: string;
     full_name: string;
     student_code: string;
-    batches: string[];
-    total_sessions: number;
-    total_steps_traced: number;
-    error_sessions: number;
-    top_concepts: string[];
+    batches?: string[];
+    batch_name?: string;
+    total_sessions?: number;
+    session_count?: number;
+    total_steps_traced?: number;
+    total_steps?: number;
+    error_sessions?: number;
+    error_count?: number;
+    top_concepts?: string[];
     last_visualized_at?: string | null;
+    last_active_at?: string | null;
   }[];
-  daily_trend: { date: string; sessions: number }[];
+  daily_trend?: { date: string; sessions: number }[];
 }
 
 export const AdminVisualizerAnalyticsPage: React.FC = () => {
   const { showToast } = useToast();
   const [data, setData] = useState<VisualizerAnalyticsData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
     apiRequest<VisualizerAnalyticsData>('/admin/visualizer/analytics')
-      .then(setData)
-      .catch((err) => showToast(err.message || 'Failed to load visualizer analytics', 'error'))
+      .then((res) => {
+        if (res && typeof res === 'object' && 'summary' in res) {
+          setData(res);
+        } else {
+          setLoadError('Unexpected analytics response format from server.');
+        }
+      })
+      .catch((err) => {
+        const msg = err.message || 'Failed to load visualizer analytics';
+        setLoadError(msg);
+        showToast(msg, 'error');
+      })
       .finally(() => setLoading(false));
   }, []);
 
   if (loading) return <LoadingSpinner label="Loading DRISHTI Code Visualizer Analytics..." />;
+  if (loadError) {
+    return (
+      <div className="rounded-2xl bg-white border border-rose-200 p-6 shadow-sm text-center space-y-2">
+        <AlertTriangle className="w-7 h-7 text-rose-600 mx-auto" />
+        <h2 className="text-base font-bold text-neutral-900">Unable to load Code Visualization Analytics</h2>
+        <p className="text-xs text-neutral-600">{loadError}</p>
+      </div>
+    );
+  }
   if (!data) return null;
 
-  const { summary, top_concepts, top_templates, error_breakdown, batch_activity, student_activity, daily_trend } = data;
-  const maxTrend = Math.max(...daily_trend.map((d) => d.sessions), 1);
-  const maxConcept = Math.max(...top_concepts.map((c) => c.count), 1);
+  const summary = {
+    total_sessions: data.summary?.total_sessions ?? 0,
+    active_students_using_visualizer: data.summary?.active_students_using_visualizer ?? 0,
+    total_steps_traced: data.summary?.total_steps_traced ?? 0,
+    error_count: data.summary?.error_count ?? 0,
+    error_rate_pct: data.summary?.error_rate_pct ?? 0,
+  };
+  const top_concepts = Array.isArray(data.top_concepts) ? data.top_concepts : [];
+  const top_templates = Array.isArray(data.top_templates) ? data.top_templates : [];
+  const error_breakdown = Array.isArray(data.error_breakdown) ? data.error_breakdown : [];
+  const batch_activity = Array.isArray(data.batch_activity) ? data.batch_activity : [];
+  const student_activity = Array.isArray(data.student_activity) ? data.student_activity : [];
+  const daily_trend = Array.isArray(data.daily_trend) ? data.daily_trend : [];
+  const maxTrend = Math.max(...daily_trend.map((d) => Number(d?.sessions || 0)), 1);
+  const maxConcept = Math.max(...top_concepts.map((c) => Number(c?.count || 0)), 1);
 
   return (
     <div className="space-y-6">
@@ -177,14 +215,14 @@ export const AdminVisualizerAnalyticsPage: React.FC = () => {
             <p className="text-xs text-neutral-500 py-4">Students have not launched seeded templates yet.</p>
           ) : (
             <div className="divide-y divide-neutral-100">
-              {top_templates.map((t) => (
-                <div key={t.template_id} className="py-2.5 flex items-center justify-between text-sm">
+              {top_templates.map((t, idx) => (
+                <div key={t.template_id || `${t.title}-${idx}`} className="py-2.5 flex items-center justify-between text-sm">
                   <div>
                     <div className="font-semibold text-neutral-900">{t.title}</div>
-                    <div className="text-xs text-neutral-500">{t.category}</div>
+                    <div className="text-xs text-neutral-500">{t.category || 'Python Program'}</div>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
-                    {t.runs} runs
+                    {t.runs ?? t.count ?? 0} runs
                   </span>
                 </div>
               ))}
@@ -225,7 +263,7 @@ export const AdminVisualizerAnalyticsPage: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <h3 className="font-bold text-neutral-900 text-sm">{b.batch_name}</h3>
                   <span className="px-2 py-0.5 rounded-full bg-orange-100 text-orange-700 text-[11px] font-semibold">
-                    {b.total_sessions} runs
+                    {b.total_sessions ?? b.session_count ?? 0} runs
                   </span>
                 </div>
                 <div className="text-xs text-neutral-600 flex justify-between">
@@ -264,14 +302,22 @@ export const AdminVisualizerAnalyticsPage: React.FC = () => {
                       <div className="text-xs font-mono text-orange-600">{s.student_code}</div>
                     </td>
                     <td className="px-4 py-3 text-xs text-neutral-600">
-                      {s.batches.length > 0 ? s.batches.join(', ') : 'Unassigned'}
+                      {Array.isArray(s.batches) && s.batches.length > 0
+                        ? s.batches.join(', ')
+                        : s.batch_name || 'Unassigned'}
                     </td>
-                    <td className="px-4 py-3 font-semibold text-neutral-900">{s.total_sessions}</td>
-                    <td className="px-4 py-3 text-neutral-700">{s.total_steps_traced}</td>
-                    <td className="px-4 py-3 text-rose-600 font-medium">{s.error_sessions}</td>
+                    <td className="px-4 py-3 font-semibold text-neutral-900">
+                      {s.total_sessions ?? s.session_count ?? 0}
+                    </td>
+                    <td className="px-4 py-3 text-neutral-700">
+                      {s.total_steps_traced ?? s.total_steps ?? 0}
+                    </td>
+                    <td className="px-4 py-3 text-rose-600 font-medium">
+                      {s.error_sessions ?? s.error_count ?? 0}
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap gap-1">
-                        {s.top_concepts.map((c) => (
+                        {(Array.isArray(s.top_concepts) ? s.top_concepts : []).map((c) => (
                           <span key={c} className="px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 text-[11px] font-medium">
                             {c}
                           </span>
