@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Code2,
   Edit3,
   Eye,
@@ -14,6 +15,7 @@ import {
   Layers,
   Lock,
   MessageSquareWarning,
+  MoreVertical,
   Plus,
   RefreshCw,
   Search,
@@ -21,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  TrendingUp,
   Users,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -223,11 +226,17 @@ export const AdminPracticePage: React.FC = () => {
   const [analyticsDateFrom, setAnalyticsDateFrom] = useState('');
   const [analyticsDateTo, setAnalyticsDateTo] = useState('');
 
-  // Day-wise grouping & bulk publish/unpublish state
+  // Day-wise grouping & bulk actions state
   const [viewMode, setViewMode] = useState<'day' | 'flat'>('day');
   const [collapsedDays, setCollapsedDays] = useState<Record<string, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkUpdating, setBulkUpdating] = useState(false);
+  const [bulkDeleteTarget, setBulkDeleteTarget] = useState<{
+    ids: string[];
+    label: string;
+    count: number;
+  } | null>(null);
+  const [openMoreMenuId, setOpenMoreMenuId] = useState<string | null>(null);
 
   const loadQuestionsAndMeta = async () => {
     setLoading(true);
@@ -282,6 +291,13 @@ export const AdminPracticePage: React.FC = () => {
       loadAnalytics();
     }
   }, [activeTab, analyticsBatch, analyticsQuestion, analyticsDateFrom, analyticsDateTo]);
+
+  useEffect(() => {
+    if (!openMoreMenuId) return;
+    const handleOutside = () => setOpenMoreMenuId(null);
+    window.addEventListener('click', handleOutside);
+    return () => window.removeEventListener('click', handleOutside);
+  }, [openMoreMenuId]);
 
   const openCreateModal = () => {
     setEditingId(null);
@@ -440,17 +456,41 @@ export const AdminPracticePage: React.FC = () => {
       list.push(q);
       map.set(key, list);
     }
+    const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     return Array.from(map.entries())
       .sort((a, b) => b[0].localeCompare(a[0]))
-      .map(([dateKey, items], idx, arr) => ({
-        dateKey,
-        dayNumber: arr.length - idx,
-        label: formatGroupDateLabel(dateKey),
-        items,
-        publishedIds: items.filter((i) => i.status === 'published').map((i) => i.id),
-        draftIds: items.filter((i) => i.status !== 'published').map((i) => i.id),
-      }));
+      .map(([dateKey, items], idx, arr) => {
+        const topicsPreview = Array.from(new Set(items.map((i) => i.topic).filter(Boolean)));
+        const totalSubs = items.reduce((acc, i) => acc + (i.submissions_count || 0), 0);
+        const totalCompleted = items.reduce((acc, i) => acc + (i.completed_count || 0), 0);
+        return {
+          dateKey,
+          dayNumber: arr.length - idx,
+          isToday: dateKey === todayIst,
+          label: formatGroupDateLabel(dateKey),
+          items,
+          allIds: items.map((i) => i.id),
+          publishedIds: items.filter((i) => i.status === 'published').map((i) => i.id),
+          draftIds: items.filter((i) => i.status !== 'published').map((i) => i.id),
+          topicsPreview,
+          totalSubs,
+          totalCompleted,
+        };
+      });
   })();
+
+  const allDaysCollapsed =
+    dayGroups.length > 0 && dayGroups.every((grp) => Boolean(collapsedDays[grp.dateKey]));
+
+  const toggleAllDays = () => {
+    if (allDaysCollapsed) {
+      setCollapsedDays({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const grp of dayGroups) next[grp.dateKey] = true;
+      setCollapsedDays(next);
+    }
+  };
 
   const toggleSelectId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -466,13 +506,35 @@ export const AdminPracticePage: React.FC = () => {
 
   const handleDelete = async () => {
     if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
     try {
-      await apiRequest(`/admin/practice/questions/${deleteTarget.id}`, { method: 'DELETE' });
+      await apiRequest(`/admin/practice/questions/${targetId}`, { method: 'DELETE' });
       showToast('Practice question deleted.', 'success');
+      setSelectedIds((prev) => prev.filter((id) => id !== targetId));
       setDeleteTarget(null);
-      loadQuestionsAndMeta();
+      await loadQuestionsAndMeta();
     } catch (err: any) {
       showToast(err.message || 'Delete failed', 'error');
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (!bulkDeleteTarget || bulkDeleteTarget.ids.length === 0) return;
+    const targetIds = bulkDeleteTarget.ids;
+    setBulkUpdating(true);
+    try {
+      const res = await apiRequest<{ deleted_count: number }>('/admin/practice/questions/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ question_ids: targetIds }),
+      });
+      showToast(`Deleted ${res.deleted_count} practice question(s) (${bulkDeleteTarget.label}).`, 'success');
+      setSelectedIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      setBulkDeleteTarget(null);
+      await loadQuestionsAndMeta();
+    } catch (err: any) {
+      showToast(err.message || 'Bulk delete failed', 'error');
+    } finally {
+      setBulkUpdating(false);
     }
   };
 
@@ -680,6 +742,253 @@ export const AdminPracticePage: React.FC = () => {
         ]),
       ).length;
 
+  const publishedTotalCount = questions.filter((q) => q.status === 'published').length;
+  const draftTotalCount = questions.length - publishedTotalCount;
+  const totalSubmissionsCount = questions.reduce((sum, q) => sum + (q.submissions_count || 0), 0);
+  const totalCompletedCount = questions.reduce((sum, q) => sum + (q.completed_count || 0), 0);
+  const hasActiveFilters = Boolean(search.trim() || topicFilter || diffFilter || statusFilter);
+
+  const renderQuestionCard = (q: PracticeQuestionSummary, nested = false) => {
+    const isMenuOpen = openMoreMenuId === q.id;
+    const isSelected = selectedIds.includes(q.id);
+    const completionPct =
+      q.eligible_students > 0
+        ? Math.min(100, Math.round(((q.completed_count || 0) / q.eligible_students) * 100))
+        : 0;
+    const diffBadgeClass =
+      q.difficulty === 'easy'
+        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+        : q.difficulty === 'medium'
+        ? 'bg-amber-50 text-amber-800 border-amber-200'
+        : 'bg-rose-50 text-rose-700 border-rose-200';
+
+    return (
+      <div
+        key={q.id}
+        className={`group relative transition-all duration-150 ${
+          nested
+            ? `px-5 py-4 hover:bg-orange-50/30 ${isSelected ? 'bg-orange-50/40' : 'bg-white'}`
+            : `rounded-2xl bg-white border p-5 shadow-sm hover:shadow-md hover:border-orange-300 ${
+                isSelected ? 'border-orange-400 bg-orange-50/20' : 'border-neutral-200'
+              }`
+        }`}
+      >
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={() => toggleSelectId(q.id)}
+              aria-label={`Select ${q.title}`}
+              className="mt-1.5 w-4 h-4 rounded accent-orange-600 cursor-pointer shrink-0"
+            />
+            <span
+              className={`mt-1 w-1 self-stretch rounded-full shrink-0 ${
+                q.status === 'published' ? 'bg-emerald-500' : 'bg-amber-400'
+              }`}
+            />
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide ${
+                    q.status === 'published'
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      q.status === 'published' ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  {q.status}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full bg-orange-50 border border-orange-200/70 text-orange-700 text-[11px] font-semibold">
+                  {q.topic}
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full border text-[11px] font-semibold capitalize ${diffBadgeClass}`}
+                >
+                  {q.difficulty}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-bold uppercase">
+                  {q.language || 'python'}
+                </span>
+                {q.validation_summary?.curriculum_compatible && (
+                  <span
+                    title="Validated against curriculum syllabus"
+                    className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1"
+                  >
+                    <ShieldCheck className="w-3 h-3" /> Verified
+                  </span>
+                )}
+                {q.is_approved === false && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                    Pending Review
+                  </span>
+                )}
+                {(q.open_feedback_count ?? 0) > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
+                    {q.open_feedback_count} Issue(s)
+                  </span>
+                )}
+                <span className="text-[11px] text-neutral-500 ml-0.5">
+                  {q.test_cases_count} tests ({q.hidden_test_cases_count} hidden) • {q.hints_count} hints
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openPreviewQuestion(q)}
+                className="text-left block group/title"
+              >
+                <h2 className="text-base font-bold text-neutral-900 group-hover/title:text-orange-600 transition-colors">
+                  {q.title}
+                </h2>
+              </button>
+              <p className="text-xs text-neutral-600 line-clamp-2 leading-relaxed">{q.description}</p>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 pt-1">
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-100/80 px-2 py-0.5 text-neutral-700 font-medium">
+                  {q.assign_all ? (
+                    <Globe className="w-3.5 h-3.5 text-orange-600" />
+                  ) : (
+                    <Users className="w-3.5 h-3.5 text-orange-600" />
+                  )}
+                  {q.assign_all
+                    ? 'All Active Students'
+                    : q.batch_names.length > 0
+                    ? `Batches: ${q.batch_names.join(', ')}`
+                    : q.student_ids.length > 0
+                    ? `${q.student_ids.length} student(s)`
+                    : 'Unassigned'}
+                </span>
+                <span>{q.eligible_students} eligible</span>
+                <button
+                  type="button"
+                  onClick={() => openSubmissions(q)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-neutral-50 hover:bg-orange-50 border border-neutral-200 hover:border-orange-200 px-2.5 py-0.5 text-neutral-700 hover:text-orange-700 transition font-medium"
+                >
+                  <span>{q.submissions_count} submissions</span>
+                  <span className="text-emerald-700 font-bold">• {q.completed_count} done</span>
+                  {q.eligible_students > 0 && (
+                    <span className="w-12 h-1.5 rounded-full bg-neutral-200 overflow-hidden inline-block">
+                      <span
+                        className="block h-full bg-emerald-500 rounded-full transition-all"
+                        style={{ width: `${completionPct}%` }}
+                      />
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 xl:pl-2">
+            <button
+              type="button"
+              onClick={() => openPreviewQuestion(q)}
+              className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 bg-white hover:bg-neutral-50 hover:border-neutral-300 px-2.5 py-1.5 text-xs font-semibold text-neutral-700 transition"
+            >
+              <Eye className="w-3.5 h-3.5 text-neutral-500" /> Preview
+            </button>
+            {q.is_approved === false && (
+              <button
+                type="button"
+                disabled={approvingQId === q.id}
+                onClick={() => handleApproveQuestion(q, true)}
+                className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 transition"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {approvingQId === q.id ? 'Approving...' : 'Approve & Publish'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleTogglePublish(q)}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                q.status === 'published'
+                  ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                  : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
+              }`}
+            >
+              {q.status === 'published' ? <Lock className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
+              {q.status === 'published' ? 'Unpublish' : 'Publish'}
+            </button>
+            <button
+              type="button"
+              onClick={() => openEditModal(q)}
+              title="Edit Question"
+              className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 bg-white hover:bg-orange-50 hover:border-orange-300 px-2.5 py-1.5 text-xs font-semibold text-neutral-700 hover:text-orange-700 transition"
+            >
+              <Edit3 className="w-3.5 h-3.5" /> Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => setDeleteTarget(q)}
+              title="Delete Question"
+              className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-600 hover:border-rose-600 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:text-white transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete
+            </button>
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setOpenMoreMenuId(isMenuOpen ? null : q.id)}
+                title="More actions"
+                aria-label={`More actions for ${q.title}`}
+                className={`p-1.5 rounded-xl border transition ${
+                  isMenuOpen
+                    ? 'border-orange-400 bg-orange-50 text-orange-700'
+                    : 'border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50'
+                }`}
+              >
+                <MoreVertical className="w-4 h-4" />
+              </button>
+              {isMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-48 rounded-xl border border-neutral-200 bg-white shadow-lg py-1.5 z-30 text-xs">
+                  <button
+                    type="button"
+                    disabled={regeneratingQId === q.id}
+                    onClick={() => {
+                      setOpenMoreMenuId(null);
+                      handleRegenerateQuestion(q);
+                    }}
+                    className="w-full px-3 py-2 text-left flex items-center gap-2 font-medium text-orange-700 hover:bg-orange-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
+                    {regeneratingQId === q.id ? 'Regenerating...' : 'Regenerate with AI'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMoreMenuId(null);
+                      setAddToBankModalQ(q);
+                      setTargetExamId(examsList[0]?.id || '');
+                    }}
+                    className="w-full px-3 py-2 text-left flex items-center gap-2 font-medium text-indigo-700 hover:bg-indigo-50"
+                  >
+                    <ArrowRightCircle className="w-3.5 h-3.5" /> Add to Exam Bank
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMoreMenuId(null);
+                      openSubmissions(q);
+                    }}
+                    className="w-full px-3 py-2 text-left flex items-center gap-2 font-medium text-neutral-700 hover:bg-neutral-50"
+                  >
+                    <Layers className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -744,83 +1053,183 @@ export const AdminPracticePage: React.FC = () => {
 
       {activeTab === 'questions' ? (
         <>
-          {/* Filters */}
-          <div className="flex flex-col sm:flex-row gap-3">
+          {/* Interactive KPI Quick-Filter Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('')}
+              className={`rounded-2xl border bg-white p-4 text-left transition-all hover:shadow-sm ${
+                statusFilter === '' ? 'border-orange-400 ring-2 ring-orange-100' : 'border-neutral-200 hover:border-orange-200'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-neutral-500">Total Questions</span>
+                <Layers className="w-4 h-4 text-orange-600" />
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-neutral-900">{questions.length}</span>
+                <span className="text-xs text-neutral-500">in {dayGroups.length} day(s)</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter((prev) => (prev === 'published' ? '' : 'published'))}
+              className={`rounded-2xl border bg-white p-4 text-left transition-all hover:shadow-sm ${
+                statusFilter === 'published'
+                  ? 'border-emerald-400 ring-2 ring-emerald-100'
+                  : 'border-neutral-200 hover:border-emerald-200'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Published Live</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-emerald-700">{publishedTotalCount}</span>
+                <span className="text-xs text-neutral-500">visible to students</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter((prev) => (prev === 'draft' ? '' : 'draft'))}
+              className={`rounded-2xl border bg-white p-4 text-left transition-all hover:shadow-sm ${
+                statusFilter === 'draft'
+                  ? 'border-amber-400 ring-2 ring-amber-100'
+                  : 'border-neutral-200 hover:border-amber-200'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700">Draft Queue</span>
+                <Lock className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-amber-700">{draftTotalCount}</span>
+                <span className="text-xs text-neutral-500">hidden from students</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('analytics')}
+              className="rounded-2xl border border-neutral-200 hover:border-orange-300 bg-white p-4 text-left transition-all hover:shadow-sm"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-neutral-500">Student Activity</span>
+                <TrendingUp className="w-4 h-4 text-orange-600" />
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-neutral-900">{totalSubmissionsCount}</span>
+                <span className="text-xs font-semibold text-emerald-700">{totalCompletedCount} completed</span>
+              </div>
+            </button>
+          </div>
+
+          {/* Filters & View Switcher */}
+          <div className="rounded-2xl border border-neutral-200 bg-white p-3 shadow-sm flex flex-col lg:flex-row lg:items-center gap-3">
             <div className="relative flex-1">
-              <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-3" />
+              <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-2.5" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && loadQuestionsAndMeta()}
-                placeholder="Search practice questions by title or topic..."
-                className="w-full rounded-xl border border-neutral-200 bg-white pl-10 pr-4 py-2 text-sm outline-none focus:border-orange-500"
+                placeholder="Search practice questions by title or topic (press Enter)..."
+                className="w-full rounded-xl border border-neutral-200 bg-neutral-50/50 focus:bg-white pl-10 pr-4 py-2 text-sm outline-none focus:border-orange-500 transition"
               />
             </div>
-            <select
-              value={topicFilter}
-              onChange={(e) => setTopicFilter(e.target.value)}
-              className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm outline-none"
-            >
-              <option value="">All Topics</option>
-              {PRACTICE_TOPICS.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            <select
-              value={diffFilter}
-              onChange={(e) => setDiffFilter(e.target.value)}
-              className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm outline-none"
-            >
-              <option value="">All Difficulties</option>
-              <option value="easy">Easy</option>
-              <option value="medium">Medium</option>
-              <option value="hard">Hard</option>
-            </select>
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm outline-none"
-            >
-              <option value="">All Status</option>
-              <option value="published">Published</option>
-              <option value="draft">Draft</option>
-            </select>
-            <div className="inline-flex rounded-xl border border-neutral-200 bg-white p-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setViewMode('day')}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  viewMode === 'day' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-neutral-50'
-                }`}
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={topicFilter}
+                onChange={(e) => setTopicFilter(e.target.value)}
+                className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 outline-none focus:border-orange-500"
               >
-                <Calendar className="w-3.5 h-3.5" /> Day-wise
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('flat')}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  viewMode === 'flat' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-neutral-50'
-                }`}
+                <option value="">All Topics</option>
+                {PRACTICE_TOPICS.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={diffFilter}
+                onChange={(e) => setDiffFilter(e.target.value)}
+                className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 outline-none focus:border-orange-500"
               >
-                <Layers className="w-3.5 h-3.5" /> All List
-              </button>
+                <option value="">All Difficulties</option>
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-xl border border-neutral-200 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 outline-none focus:border-orange-500"
+              >
+                <option value="">All Status</option>
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+              </select>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setTopicFilter('');
+                    setDiffFilter('');
+                    setStatusFilter('');
+                  }}
+                  className="rounded-xl border border-neutral-200 hover:bg-neutral-100 px-2.5 py-2 text-xs font-semibold text-neutral-600"
+                >
+                  Reset
+                </button>
+              )}
+              {viewMode === 'day' && dayGroups.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllDays}
+                  className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 bg-white hover:bg-neutral-50 px-3 py-2 text-xs font-semibold text-neutral-700"
+                >
+                  <ChevronsUpDown className="w-3.5 h-3.5 text-neutral-500" />
+                  {allDaysCollapsed ? 'Expand All' : 'Collapse All'}
+                </button>
+              )}
+              <div className="inline-flex rounded-xl border border-neutral-200 bg-neutral-100 p-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('day')}
+                  className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    viewMode === 'day' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-white'
+                  }`}
+                >
+                  <Calendar className="w-3.5 h-3.5" /> Day-wise
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('flat')}
+                  className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    viewMode === 'flat' ? 'bg-orange-600 text-white shadow-sm' : 'text-neutral-600 hover:bg-white'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" /> All List
+                </button>
+              </div>
             </div>
           </div>
 
           {selectedIds.length > 0 && (
-            <div className="rounded-2xl border border-orange-200 bg-orange-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs font-bold text-orange-950">
-                {selectedIds.length} question(s) selected
+            <div className="rounded-2xl border border-orange-300 bg-gradient-to-r from-orange-50 to-amber-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+              <div className="flex items-center gap-2 text-xs font-bold text-orange-950">
+                <span className="px-2 py-0.5 rounded-full bg-orange-600 text-white">{selectedIds.length}</span>
+                <span>question(s) selected</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={bulkUpdating}
                   onClick={() => handleBulkStatus(selectedIds, 'published', 'selected')}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50 shadow-sm"
                 >
                   <Send className="w-3.5 h-3.5" /> Publish Selected ({selectedIds.length})
                 </button>
@@ -831,6 +1240,20 @@ export const AdminPracticePage: React.FC = () => {
                   className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-100 hover:bg-amber-200 text-amber-900 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                 >
                   <Lock className="w-3.5 h-3.5" /> Unpublish Selected ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkUpdating}
+                  onClick={() =>
+                    setBulkDeleteTarget({
+                      ids: selectedIds,
+                      label: `${selectedIds.length} Selected Question(s)`,
+                      count: selectedIds.length,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50 shadow-sm"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete Selected ({selectedIds.length})
                 </button>
                 <button
                   type="button"
@@ -848,7 +1271,7 @@ export const AdminPracticePage: React.FC = () => {
           ) : questions.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-neutral-300 bg-white p-12 text-center text-sm text-neutral-500 space-y-3">
               <p>
-                No practice questions yet. Generate verified Python questions automatically with AI or create one manually.
+                No practice questions match your current filters. Generate verified Python questions automatically with AI or create one manually.
               </p>
               <button
                 type="button"
@@ -864,12 +1287,23 @@ export const AdminPracticePage: React.FC = () => {
                 const isCollapsed = !!collapsedDays[grp.dateKey];
                 const allDaySelected =
                   grp.items.length > 0 && grp.items.every((item) => selectedIds.includes(item.id));
+                const dayPublishPct =
+                  grp.items.length > 0 ? Math.round((grp.publishedIds.length / grp.items.length) * 100) : 0;
+
                 return (
                   <div
                     key={grp.dateKey}
-                    className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden"
+                    className={`rounded-2xl border bg-white shadow-sm overflow-visible transition-all ${
+                      grp.isToday ? 'border-orange-300' : 'border-neutral-200'
+                    }`}
                   >
-                    <div className="px-5 py-3.5 bg-neutral-50/90 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3">
+                    <div
+                      className={`px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-3 rounded-t-2xl ${
+                        grp.isToday
+                          ? 'bg-gradient-to-r from-orange-50/90 via-white to-amber-50/50 border-orange-200'
+                          : 'bg-neutral-50/90 border-neutral-200'
+                      } ${isCollapsed ? 'rounded-b-2xl border-b-0' : ''}`}
+                    >
                       <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                         <input
                           type="checkbox"
@@ -883,19 +1317,27 @@ export const AdminPracticePage: React.FC = () => {
                           onClick={() =>
                             setCollapsedDays((prev) => ({ ...prev, [grp.dateKey]: !prev[grp.dateKey] }))
                           }
-                          className="inline-flex items-center gap-2 text-left"
+                          className="inline-flex items-center gap-2 text-left group/day"
                         >
                           {isCollapsed ? (
-                            <ChevronRight className="w-4 h-4 text-neutral-500" />
+                            <ChevronRight className="w-4 h-4 text-neutral-500 group-hover/day:text-orange-600 transition" />
                           ) : (
-                            <ChevronDown className="w-4 h-4 text-neutral-500" />
+                            <ChevronDown className="w-4 h-4 text-neutral-500 group-hover/day:text-orange-600 transition" />
                           )}
-                          <span className="px-2 py-0.5 rounded-md bg-orange-100 text-orange-800 text-[11px] font-bold">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-bold ${
+                              grp.isToday ? 'bg-orange-600 text-white shadow-sm' : 'bg-orange-100 text-orange-800'
+                            }`}
+                          >
+                            {grp.isToday && <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />}
                             Day {grp.dayNumber}
                           </span>
-                          <span className="text-sm font-bold text-neutral-900">{grp.label}</span>
+                          <span className="text-sm font-bold text-neutral-900 group-hover/day:text-orange-700 transition">
+                            {grp.label}
+                          </span>
                         </button>
-                        <span className="px-2.5 py-0.5 rounded-full bg-neutral-200/70 text-neutral-700 text-[11px] font-semibold">
+
+                        <span className="px-2.5 py-0.5 rounded-full bg-neutral-200/75 text-neutral-700 text-[11px] font-semibold">
                           {grp.items.length} Questions
                         </span>
                         {grp.publishedIds.length > 0 && (
@@ -908,6 +1350,35 @@ export const AdminPracticePage: React.FC = () => {
                             {grp.draftIds.length} Draft
                           </span>
                         )}
+                        {grp.totalSubs > 0 && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-semibold">
+                            {grp.totalSubs} subs • {grp.totalCompleted} solved
+                          </span>
+                        )}
+                        <div className="hidden md:flex items-center gap-1.5 pl-1">
+                          {grp.topicsPreview.slice(0, 2).map((t) => (
+                            <span
+                              key={t}
+                              className="px-2 py-0.5 rounded-md border border-neutral-200 bg-white text-[10px] font-semibold text-neutral-600"
+                            >
+                              {t}
+                            </span>
+                          ))}
+                          {grp.topicsPreview.length > 2 && (
+                            <span className="text-[11px] font-semibold text-neutral-500">
+                              +{grp.topicsPreview.length - 2} topics
+                            </span>
+                          )}
+                          <span
+                            title={`${dayPublishPct}% published`}
+                            className="ml-1 w-14 h-1.5 rounded-full bg-neutral-200 overflow-hidden inline-block"
+                          >
+                            <span
+                              className="block h-full bg-emerald-500 rounded-full transition-all"
+                              style={{ width: `${dayPublishPct}%` }}
+                            />
+                          </span>
+                        </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
@@ -916,7 +1387,7 @@ export const AdminPracticePage: React.FC = () => {
                             type="button"
                             disabled={bulkUpdating}
                             onClick={() => handleBulkStatus(grp.draftIds, 'published', `Day ${grp.dayNumber}`)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-50 shadow-sm transition"
                           >
                             <Send className="w-3.5 h-3.5" /> Publish Day ({grp.draftIds.length})
                           </button>
@@ -926,164 +1397,31 @@ export const AdminPracticePage: React.FC = () => {
                             type="button"
                             disabled={bulkUpdating}
                             onClick={() => handleBulkStatus(grp.publishedIds, 'draft', `Day ${grp.dayNumber}`)}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 px-3 py-1.5 text-xs font-semibold disabled:opacity-50 transition"
                           >
                             <Lock className="w-3.5 h-3.5" /> Unpublish Day ({grp.publishedIds.length})
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={bulkUpdating}
+                          onClick={() =>
+                            setBulkDeleteTarget({
+                              ids: grp.allIds,
+                              label: `Day ${grp.dayNumber} (${grp.label})`,
+                              count: grp.allIds.length,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-white hover:bg-rose-600 text-rose-700 hover:text-white hover:border-rose-600 px-3 py-1.5 text-xs font-semibold disabled:opacity-50 transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Delete Day ({grp.items.length})
+                        </button>
                       </div>
                     </div>
 
                     {!isCollapsed && (
-                      <div className="divide-y divide-neutral-100">
-                        {grp.items.map((q) => (
-                          <div
-                            key={q.id}
-                            className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-orange-50/20 transition"
-                          >
-                            <div className="flex items-start gap-3 min-w-0 flex-1">
-                              <input
-                                type="checkbox"
-                                checked={selectedIds.includes(q.id)}
-                                onChange={() => toggleSelectId(q.id)}
-                                aria-label={`Select ${q.title}`}
-                                className="mt-1 w-4 h-4 rounded accent-orange-600 cursor-pointer shrink-0"
-                              />
-                              <div className="space-y-2 min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span
-                                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
-                                      q.status === 'published' ? 'bg-emerald-100 text-emerald-700' : 'bg-neutral-200 text-neutral-700'
-                                    }`}
-                                  >
-                                    {q.status}
-                                  </span>
-                                  <span className="px-2.5 py-0.5 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
-                                    {q.topic}
-                                  </span>
-                                  <span className="px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-700 text-xs font-semibold capitalize">
-                                    {q.difficulty}
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold uppercase">
-                                    {q.language || 'python'}
-                                  </span>
-                                  {q.validation_summary?.curriculum_compatible && (
-                                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1">
-                                      <ShieldCheck className="w-3 h-3" /> Curriculum Compatible
-                                    </span>
-                                  )}
-                                  {q.is_approved === false && (
-                                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
-                                      Pending Review
-                                    </span>
-                                  )}
-                                  {(q.open_feedback_count ?? 0) > 0 && (
-                                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
-                                      {q.open_feedback_count} Issue(s)
-                                    </span>
-                                  )}
-                                  <span className="text-xs text-neutral-500">
-                                    {q.test_cases_count} tests ({q.hidden_test_cases_count} hidden) • {q.hints_count} hints
-                                  </span>
-                                </div>
-
-                                <h2 className="text-base font-bold text-neutral-900">{q.title}</h2>
-                                <p className="text-xs text-neutral-600 line-clamp-2">{q.description}</p>
-
-                                <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 pt-1">
-                                  <span className="inline-flex items-center gap-1">
-                                    {q.assign_all ? <Globe className="w-3.5 h-3.5 text-orange-600" /> : <Users className="w-3.5 h-3.5 text-orange-600" />}
-                                    {q.assign_all
-                                      ? 'Assigned to All Students'
-                                      : q.batch_names.length > 0
-                                      ? `Batches: ${q.batch_names.join(', ')}`
-                                      : q.student_ids.length > 0
-                                      ? `${q.student_ids.length} selected student(s)`
-                                      : 'Unassigned'}
-                                  </span>
-                                  <span>• {q.eligible_students} eligible</span>
-                                  <span>• {q.submissions_count} submissions</span>
-                                  <span className="text-emerald-700 font-semibold">• {q.completed_count} completed</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => openPreviewQuestion(q)}
-                                className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-700"
-                              >
-                                <Eye className="w-3.5 h-3.5" /> Preview
-                              </button>
-                              {q.is_approved === false && (
-                                <button
-                                  type="button"
-                                  disabled={approvingQId === q.id}
-                                  onClick={() => handleApproveQuestion(q, true)}
-                                  className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  {approvingQId === q.id ? 'Approving...' : 'Approve & Publish'}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={regeneratingQId === q.id}
-                                onClick={() => handleRegenerateQuestion(q)}
-                                className="inline-flex items-center gap-1 rounded-xl border border-orange-200 text-orange-700 hover:bg-orange-50 px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                              >
-                                <RefreshCw className={`w-3.5 h-3.5 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
-                                Regenerate
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setAddToBankModalQ(q);
-                                  setTargetExamId(examsList[0]?.id || '');
-                                }}
-                                className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold"
-                              >
-                                <ArrowRightCircle className="w-3.5 h-3.5" /> Add to Exam Bank
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openSubmissions(q)}
-                                className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-3 py-1.5 text-xs font-semibold text-neutral-700"
-                              >
-                                <Layers className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleTogglePublish(q)}
-                                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold ${
-                                  q.status === 'published'
-                                    ? 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                }`}
-                              >
-                                <Send className="w-3.5 h-3.5" />
-                                {q.status === 'published' ? 'Unpublish' : 'Publish'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(q)}
-                                title="Edit Question"
-                                className="p-2 rounded-lg hover:bg-orange-50 text-orange-600"
-                              >
-                                <Edit3 className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setDeleteTarget(q)}
-                                title="Delete Question"
-                                className="p-2 rounded-lg hover:bg-rose-50 text-rose-600"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                      <div className="divide-y divide-neutral-100 rounded-b-2xl">
+                        {grp.items.map((q) => renderQuestionCard(q, true))}
                       </div>
                     )}
                   </div>
@@ -1091,147 +1429,7 @@ export const AdminPracticePage: React.FC = () => {
               })}
             </div>
           ) : (
-            <div className="space-y-3">
-              {questions.map((q) => (
-                <div
-                  key={q.id}
-                  className="rounded-2xl bg-white border border-neutral-200 p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-orange-300 transition"
-                >
-                  <div className="space-y-2 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
-                          q.status === 'published' ? 'bg-emerald-100 text-emerald-700' : 'bg-neutral-200 text-neutral-700'
-                        }`}
-                      >
-                        {q.status}
-                      </span>
-                      <span className="px-2.5 py-0.5 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
-                        {q.topic}
-                      </span>
-                      <span className="px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-700 text-xs font-semibold capitalize">
-                        {q.difficulty}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold uppercase">
-                        {q.language || 'python'}
-                      </span>
-                      {q.validation_summary?.curriculum_compatible && (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1">
-                          <ShieldCheck className="w-3 h-3" /> Curriculum Compatible
-                        </span>
-                      )}
-                      {q.is_approved === false && (
-                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
-                          Pending Review
-                        </span>
-                      )}
-                      {(q.open_feedback_count ?? 0) > 0 && (
-                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
-                          {q.open_feedback_count} Issue(s)
-                        </span>
-                      )}
-                      <span className="text-xs text-neutral-500">
-                        {q.test_cases_count} tests ({q.hidden_test_cases_count} hidden) • {q.hints_count} hints
-                      </span>
-                    </div>
-
-                    <h2 className="text-base font-bold text-neutral-900">{q.title}</h2>
-                    <p className="text-xs text-neutral-600 line-clamp-2">{q.description}</p>
-
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 pt-1">
-                      <span className="inline-flex items-center gap-1">
-                        {q.assign_all ? <Globe className="w-3.5 h-3.5 text-orange-600" /> : <Users className="w-3.5 h-3.5 text-orange-600" />}
-                        {q.assign_all
-                          ? 'Assigned to All Students'
-                          : q.batch_names.length > 0
-                          ? `Batches: ${q.batch_names.join(', ')}`
-                          : q.student_ids.length > 0
-                          ? `${q.student_ids.length} selected student(s)`
-                          : 'Unassigned'}
-                      </span>
-                      <span>• {q.eligible_students} eligible</span>
-                      <span>• {q.submissions_count} submissions</span>
-                      <span className="text-emerald-700 font-semibold">• {q.completed_count} completed</span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => openPreviewQuestion(q)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-700"
-                    >
-                      <Eye className="w-3.5 h-3.5" /> Preview
-                    </button>
-                    {q.is_approved === false && (
-                      <button
-                        type="button"
-                        disabled={approvingQId === q.id}
-                        onClick={() => handleApproveQuestion(q, true)}
-                        className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        {approvingQId === q.id ? 'Approving...' : 'Approve & Publish'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={regeneratingQId === q.id}
-                      onClick={() => handleRegenerateQuestion(q)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-orange-200 text-orange-700 hover:bg-orange-50 px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${regeneratingQId === q.id ? 'animate-spin' : ''}`} />
-                      Regenerate
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAddToBankModalQ(q);
-                        setTargetExamId(examsList[0]?.id || '');
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold"
-                    >
-                      <ArrowRightCircle className="w-3.5 h-3.5" /> Add to Exam Bank
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openSubmissions(q)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-200 hover:bg-neutral-50 px-3 py-1.5 text-xs font-semibold text-neutral-700"
-                    >
-                      <Layers className="w-3.5 h-3.5" /> Submissions ({q.submissions_count})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleTogglePublish(q)}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold ${
-                        q.status === 'published'
-                          ? 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                      }`}
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      {q.status === 'published' ? 'Unpublish' : 'Publish'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(q)}
-                      title="Edit Question"
-                      className="p-2 rounded-lg hover:bg-orange-50 text-orange-600"
-                    >
-                      <Edit3 className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(q)}
-                      title="Delete Question"
-                      className="p-2 rounded-lg hover:bg-rose-50 text-rose-600"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+            <div className="space-y-3">{questions.map((q) => renderQuestionCard(q, false))}</div>
           )}
         </>
       ) : activeTab === 'feedback' ? (
@@ -2389,6 +2587,18 @@ export const AdminPracticePage: React.FC = () => {
         onCancel={() => setDeleteTarget(null)}
       />
 
+      <ConfirmDialog
+        open={Boolean(bulkDeleteTarget)}
+        title="Delete Multiple Practice Questions"
+        message={`Permanently delete ${bulkDeleteTarget?.count ?? 0} practice question(s) in ${
+          bulkDeleteTarget?.label ?? 'this group'
+        }, along with all student submissions and attempts? This action cannot be undone.`}
+        confirmLabel={`Delete ${bulkDeleteTarget?.count ?? 0} Question(s)`}
+        danger
+        onConfirm={handleBulkDelete}
+        onCancel={() => setBulkDeleteTarget(null)}
+      />
+
       {/* Admin Preview Question & Validation Modal */}
       <Modal
         open={Boolean(previewQuestion)}
@@ -2396,13 +2606,43 @@ export const AdminPracticePage: React.FC = () => {
         size="3xl"
         title={previewQuestion ? `Preview — ${previewQuestion.title}` : ''}
         footer={
-          <button
-            type="button"
-            onClick={() => setPreviewQuestion(null)}
-            className="rounded-xl border border-neutral-200 px-4 py-2 text-xs font-semibold"
-          >
-            Close
-          </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <div className="flex items-center gap-2">
+              {previewQuestion && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const qSummary = questions.find((item) => item.id === previewQuestion.id) || previewQuestion;
+                      setPreviewQuestion(null);
+                      openEditModal(qSummary);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-700 px-3 py-2 text-xs font-semibold"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" /> Edit Question
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const qSummary = questions.find((item) => item.id === previewQuestion.id) || previewQuestion;
+                      setPreviewQuestion(null);
+                      setDeleteTarget(qSummary);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white px-3 py-2 text-xs font-semibold transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                </>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPreviewQuestion(null)}
+              className="rounded-xl border border-neutral-200 px-4 py-2 text-xs font-semibold hover:bg-neutral-50"
+            >
+              Close
+            </button>
+          </div>
         }
       >
         {previewQuestion && (

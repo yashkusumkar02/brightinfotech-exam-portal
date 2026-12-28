@@ -439,3 +439,14 @@ def test_practice_ai_rejects_split_and_space_separated_input_before_lists_stage(
     )
     assert bulk_pub.status_code == 200
     assert bulk_pub.json()["updated_count"] == len(q_ids)
+
+    # Day-wise / bulk delete deletes all specified questions and their children cleanly
+    bulk_del = client.post(
+        "/api/v1/admin/practice/questions/bulk-delete",
+        headers=admin_hdrs,
+        json={"question_ids": q_ids},
+    )
+    assert bulk_del.status_code == 200, bulk_del.text
+    assert bulk_del.json()["deleted_count"] == len(q_ids)
+    remaining_ids = {item["id"] for item in client.get("/api/v1/admin/practice/questions", headers=admin_hdrs).json()}
+    assert not any(qid in remaining_ids for qid in q_ids)

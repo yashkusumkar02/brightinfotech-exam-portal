@@ -948,6 +948,10 @@ class PracticeBulkStatusRequest(BaseModel):
     status: Literal["published", "draft"]
 
 
+class PracticeBulkDeleteRequest(BaseModel):
+    question_ids: List[str] = Field(..., min_length=1)
+
+
 @router.post("/admin/practice/questions/bulk-status")
 def admin_bulk_update_practice_status(
     payload: PracticeBulkStatusRequest,
@@ -1006,6 +1010,34 @@ def admin_unpublish_practice_question(
     db.commit()
     db.refresh(q)
     return _serialize_admin_question(db, q, include_details=False)
+
+
+@router.post("/admin/practice/questions/bulk-delete")
+def admin_bulk_delete_practice_questions(
+    payload: PracticeBulkDeleteRequest,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Delete multiple practice questions (e.g., an entire day group or selection) cleanly."""
+    unique_ids = list(dict.fromkeys(qid for qid in payload.question_ids if qid))
+    rows = db.query(PracticeQuestion).filter(PracticeQuestion.id.in_(unique_ids)).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="No matching practice questions found.")
+
+    found_ids = [r.id for r in rows]
+    # Explicitly clean child rows in dependency order so bulk deletes stay atomic across SQLite and PostgreSQL
+    db.query(PracticeFeedback).filter(PracticeFeedback.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeSubmission).filter(PracticeSubmission.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeAttempt).filter(PracticeAttempt.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeAssignment).filter(PracticeAssignment.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeTestCase).filter(PracticeTestCase.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeHint).filter(PracticeHint.question_id.in_(found_ids)).delete(synchronize_session=False)
+    db.query(PracticeQuestion).filter(PracticeQuestion.id.in_(found_ids)).delete(synchronize_session=False)
+    db.commit()
+    return {
+        "deleted_count": len(found_ids),
+        "question_ids": found_ids,
+    }
 
 
 @router.delete("/admin/practice/questions/{question_id}")

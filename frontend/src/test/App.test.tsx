@@ -2137,4 +2137,110 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     expect(screen.queryByRole('button', { name: /Enable Camera Preview/i })).not.toBeInTheDocument();
     expect(mockGetUserMedia).not.toHaveBeenCalled();
   });
+
+  it('supports Day-wise Delete Day and Bulk Delete Selected in Admin Practice Management', async () => {
+    localStorage.setItem('bit_token', 'fake-admin-jwt');
+    localStorage.setItem('bit_role', 'admin');
+    let bulkDeletePayload: any = null;
+    const sampleQuestions = [
+      {
+        id: 'pq-d1',
+        title: 'Range Inclusion Check',
+        language: 'python',
+        topic: 'Conditional Statements',
+        difficulty: 'easy',
+        description: 'Determine if a number lies within a given inclusive range.',
+        status: 'published',
+        assign_all: false,
+        batch_ids: ['b5'],
+        batch_names: ['Batch 5'],
+        student_ids: [],
+        eligible_students: 2,
+        test_cases_count: 3,
+        hidden_test_cases_count: 1,
+        hints_count: 3,
+        submissions_count: 1,
+        completed_count: 1,
+        in_progress_count: 0,
+        validation_summary: { curriculum_compatible: true },
+        is_approved: true,
+        group_date: '2026-12-28',
+      },
+      {
+        id: 'pq-d2',
+        title: 'Simple Multiplication Table',
+        language: 'python',
+        topic: 'Loops',
+        difficulty: 'medium',
+        description: 'Print multiplication table from 1 to 10.',
+        status: 'draft',
+        assign_all: false,
+        batch_ids: ['b5'],
+        batch_names: ['Batch 5'],
+        student_ids: [],
+        eligible_students: 2,
+        test_cases_count: 3,
+        hidden_test_cases_count: 1,
+        hints_count: 3,
+        submissions_count: 0,
+        completed_count: 0,
+        in_progress_count: 0,
+        validation_summary: { curriculum_compatible: true },
+        is_approved: true,
+        group_date: '2026-12-28',
+      },
+    ];
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
+      if (url.includes('/auth/admin/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'adm-1', email: 'admin@brightinfotech.com', full_name: 'Admin' }),
+        });
+      }
+      if (url.includes('/admin/practice/questions/bulk-delete') && opts?.method === 'POST') {
+        bulkDeletePayload = JSON.parse(String(opts.body || '{}'));
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ deleted_count: bulkDeletePayload.question_ids?.length || 0, question_ids: bulkDeletePayload.question_ids || [] }),
+        });
+      }
+      if (url.includes('/admin/practice/questions')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => (bulkDeletePayload ? [] : sampleQuestions),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/admin/practice');
+    expect(await screen.findByText('Range Inclusion Check')).toBeInTheDocument();
+    expect(screen.getByText('Simple Multiplication Table')).toBeInTheDocument();
+
+    // Selecting a question reveals Delete Selected
+    fireEvent.click(screen.getByLabelText(/Select Range Inclusion Check/i));
+    expect(screen.getByRole('button', { name: /Delete Selected \(1\)/i })).toBeInTheDocument();
+
+    // More actions menu exposes Regenerate with AI and Add to Exam Bank
+    fireEvent.click(screen.getByLabelText(/More actions for Range Inclusion Check/i));
+    expect(await screen.findByText(/Regenerate with AI/i)).toBeInTheDocument();
+    expect(screen.getByText(/Add to Exam Bank/i)).toBeInTheDocument();
+
+    // Delete Day button triggers confirmation modal and calls bulk-delete for the whole day
+    fireEvent.click(screen.getByRole('button', { name: /Delete Day \(2\)/i }));
+    expect(await screen.findByText(/Delete Multiple Practice Questions/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Delete 2 Question\(s\)/i }));
+
+    await waitFor(() => {
+      expect(bulkDeletePayload).not.toBeNull();
+    });
+    expect(bulkDeletePayload.question_ids).toEqual(['pq-d1', 'pq-d2']);
+  });
 });
