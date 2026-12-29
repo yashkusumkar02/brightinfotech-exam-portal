@@ -12,6 +12,7 @@ from app.ai.question_generator import (
     AIProviderError,
     _call_llm_provider,
     _estimate_cost_usd,
+    _estimate_tokens,
     _extract_json_payload,
     _resolve_model_for_provider,
 )
@@ -313,16 +314,18 @@ def generate_analytics_questions_with_ai(
         key = cfg["api_key"]
         base_url = cfg.get("base_url") or ""
         try:
-            raw_text, usage = _call_llm_provider(
-                prov,
-                key,
-                model,
-                base_url,
+            raw_text = _call_llm_provider(
                 sys_prompt,
                 user_prompt,
+                provider_override=prov,
+                api_key_override=key,
+                model_override=model,
+                base_url_override=base_url,
+                json_mode=True,
                 max_tokens=3600,
-                temperature=0.35,
             )
+            prompt_tok = _estimate_tokens(sys_prompt) + _estimate_tokens(user_prompt)
+            comp_tok = _estimate_tokens(raw_text)
             if on_provider_health:
                 on_provider_health(prov, True, None, key)
 
@@ -373,17 +376,15 @@ def generate_analytics_questions_with_ai(
 
             if not accepted:
                 detail = "; ".join(f"{r['title']}: {r['reason']}" for r in rejected[:3]) or "All generated questions violated curriculum rules."
-                raise AIProviderError(422, f"Curriculum guardrail rejected generated questions ({detail}).", prov)
+                raise AIProviderError(422, f"[{prov}] Curriculum guardrail rejected generated questions ({detail}).")
 
             return {
                 "questions": accepted,
                 "rejected": rejected,
                 "provider_used": prov,
                 "model_used": model,
-                "total_tokens": int(usage.get("total_tokens", 0) or 0),
-                "estimated_cost_usd": _estimate_cost_usd(
-                    prov, model, int(usage.get("prompt_tokens", 0) or 0), int(usage.get("completion_tokens", 0) or 0)
-                ),
+                "total_tokens": prompt_tok + comp_tok,
+                "estimated_cost_usd": _estimate_cost_usd(prov, model, prompt_tok, comp_tok),
             }
         except AIProviderError as exc:
             last_error = exc
@@ -391,7 +392,7 @@ def generate_analytics_questions_with_ai(
                 on_provider_health(prov, False, exc.user_message, key)
             continue
         except Exception as exc:  # noqa: BLE001
-            last_error = AIProviderError(502, str(exc), prov)
+            last_error = AIProviderError(502, f"{prov}: {exc}")
             continue
 
     raise last_error or AIProviderError(503, "All configured AI providers failed to generate curriculum-compliant questions.")
@@ -440,8 +441,15 @@ def ask_analytics_ai_tutor(
         prov = cfg["provider"]
         model = _resolve_model_for_provider(prov, cfg.get("model") or "")
         try:
-            reply, _usage = _call_llm_provider(
-                prov, cfg["api_key"], model, cfg.get("base_url") or "", sys_prompt, user_prompt, max_tokens=600, temperature=0.3
+            reply = _call_llm_provider(
+                sys_prompt,
+                user_prompt,
+                provider_override=prov,
+                api_key_override=cfg["api_key"],
+                model_override=model,
+                base_url_override=cfg.get("base_url") or "",
+                json_mode=False,
+                max_tokens=600,
             )
             return {"reply": reply.strip(), "provider_used": prov, "approved_topics": caps["topic_names"]}
         except Exception:  # noqa: BLE001

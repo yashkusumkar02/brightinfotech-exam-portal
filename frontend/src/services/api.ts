@@ -1,7 +1,5 @@
 const ENV_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-const API_BASE =
-  ENV_API_BASE ||
-  (import.meta.env.DEV || import.meta.env.MODE === 'test' ? 'http://localhost:8000/api/v1' : '/api/v1');
+const API_BASE = ENV_API_BASE || '/api/v1';
 
 export class ApiError extends Error {
   status: number;
@@ -34,10 +32,21 @@ export async function apiRequest<T>(
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (err: any) {
+    const rawMsg = err?.message || 'Network error';
+    throw new ApiError(
+      rawMsg === 'Failed to fetch'
+        ? 'Unable to reach the backend API server. Please ensure the backend service is running and accessible.'
+        : rawMsg,
+      0,
+    );
+  }
 
   if (!response.ok) {
     let errData: any = null;

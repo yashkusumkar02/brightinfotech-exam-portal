@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     APP_TIMEZONE: str = "Asia/Kolkata"
     DEBUG: bool = False
     FRONTEND_URL: str = "http://localhost:5173"
-    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8888,http://127.0.0.1:8888"
 
     # Security
     JWT_SECRET_KEY: str = "dev-only-jwt-secret-change-in-production-32chars"

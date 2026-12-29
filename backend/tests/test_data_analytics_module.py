@@ -232,7 +232,19 @@ def test_analytics_scenarios_1_to_8_complete_end_to_end():
             },
         ]
     }
-    with patch("app.ai.analytics_generator._call_llm_provider", return_value=(json.dumps(ai_mixed_resp), {"total_tokens": 120})):
+    # Bind mock args cleanly to real _call_llm_provider signature so argument drift fails tests immediately
+    import inspect
+    from app.ai.question_generator import _call_llm_provider as _real_llm_call
+
+    _real_sig = inspect.signature(_real_llm_call)
+    _captured_calls = []
+
+    def _signature_checked_llm(*args, **kwargs):
+        _real_sig.bind(*args, **kwargs)
+        _captured_calls.append((args, kwargs))
+        return json.dumps(ai_mixed_resp)
+
+    with patch("app.ai.analytics_generator._call_llm_provider", side_effect=_signature_checked_llm):
         gen_res = client.post(
             "/api/v1/admin/analytics/questions/ai-generate",
             headers=admin_hdrs,
@@ -248,6 +260,7 @@ def test_analytics_scenarios_1_to_8_complete_end_to_end():
             },
         )
     assert gen_res.status_code == 201, gen_res.text
+    assert len(_captured_calls) == 1
     gdata = gen_res.json()
     assert gdata["generated_count"] == 1
     assert gdata["rejected_count"] == 1
