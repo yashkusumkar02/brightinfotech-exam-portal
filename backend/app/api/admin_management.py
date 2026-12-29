@@ -17,6 +17,8 @@ from app.models.models import (
     AIGenerationLog,
     AIProviderConfig,
     Admin,
+    AnalyticsBatchAccess,
+    AnalyticsStudentAccess,
     Batch,
     BatchStudent,
     Exam,
@@ -27,6 +29,14 @@ from app.models.models import (
     SecurityAuditLog,
     Student,
     VisualizationSession,
+)
+from app.services.analytics_access_service import (
+    CORE_ANALYTICS_MODULES,
+    VALID_BATCH_LEARNING_STATUSES,
+    normalize_analytics_libraries,
+    normalize_learning_status,
+    resolve_student_analytics_access,
+    serialize_batch_access_row,
 )
 from app.schemas.schemas import (
     AIProviderConfigUpdate,
@@ -512,8 +522,10 @@ def list_batches(
     db: Session = Depends(get_db),
 ):
     batches = db.query(Batch).order_by(Batch.created_at.desc()).all()
+    access_map = {row.batch_id: row for row in db.query(AnalyticsBatchAccess).all()}
     out = []
     for b in batches:
+        ba = serialize_batch_access_row(b, access_map.get(b.id))
         out.append(
             BatchOut(
                 id=b.id,
@@ -523,6 +535,9 @@ def list_batches(
                 start_date=b.start_date,
                 is_active=b.is_active,
                 student_count=len(b.student_links),
+                analytics_enabled=ba["is_enabled"],
+                analytics_status=ba["learning_status"],
+                analytics_libraries=ba["enabled_libraries"],
                 created_at=b.created_at,
             )
         )
@@ -580,6 +595,10 @@ def update_batch(
         batch.is_active = payload.is_active
     db.commit()
     db.refresh(batch)
+    ba = serialize_batch_access_row(
+        batch,
+        db.query(AnalyticsBatchAccess).filter(AnalyticsBatchAccess.batch_id == batch.id).first(),
+    )
     return BatchOut(
         id=batch.id,
         name=batch.name,
@@ -588,8 +607,84 @@ def update_batch(
         start_date=batch.start_date,
         is_active=batch.is_active,
         student_count=len(batch.student_links),
+        analytics_enabled=ba["is_enabled"],
+        analytics_status=ba["learning_status"],
+        analytics_libraries=ba["enabled_libraries"],
         created_at=batch.created_at,
     )
+
+
+@router.get("/batches/{batch_id}/analytics-access")
+def get_batch_analytics_access(
+    batch_id: str,
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return batch Data Analytics configuration + students' effective permissions & overrides."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+    ba = db.query(AnalyticsBatchAccess).filter(AnalyticsBatchAccess.batch_id == batch.id).first()
+    access_info = serialize_batch_access_row(batch, ba)
+
+    student_ids = [ln.student_id for ln in batch.student_links]
+    students = db.query(Student).filter(Student.id.in_(student_ids)).order_by(Student.full_name.asc()).all() if student_ids else []
+    student_rows = []
+    for st in students:
+        eff = resolve_student_analytics_access(db, st)
+        student_rows.append({
+            "id": st.id,
+            "student_code": st.student_code,
+            "full_name": st.full_name,
+            "username": st.username,
+            "is_active": st.is_active,
+            "override_mode": eff["override_mode"],
+            "has_access": eff["has_access"],
+            "access_source": eff["access_source"],
+            "enabled_libraries": eff["enabled_libraries"],
+            "reason": eff.get("reason"),
+        })
+
+    return {
+        **access_info,
+        "available_libraries": CORE_ANALYTICS_MODULES + [{"id": "projects", "label": "Real-World Projects"}],
+        "learning_statuses": sorted(VALID_BATCH_LEARNING_STATUSES),
+        "students": student_rows,
+    }
+
+
+@router.put("/batches/{batch_id}/analytics-access")
+def update_batch_analytics_access(
+    batch_id: str,
+    payload: dict = Body(...),
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Enable/disable Data Analytics and allowed libraries independently for one batch without wiping progress."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found.")
+
+    row = db.query(AnalyticsBatchAccess).filter(AnalyticsBatchAccess.batch_id == batch.id).first()
+    if not row:
+        row = AnalyticsBatchAccess(batch_id=batch.id)
+        db.add(row)
+
+    is_enabled = bool(payload.get("is_enabled", row.is_enabled))
+    raw_libs = payload.get("enabled_libraries")
+    libs = normalize_analytics_libraries(raw_libs if raw_libs is not None else row.enabled_libraries)
+    if is_enabled and raw_libs is None and not libs:
+        libs = ["python_foundation", "numpy"]
+    learning_status = normalize_learning_status(payload.get("learning_status"), is_enabled=is_enabled)
+
+    row.is_enabled = is_enabled
+    row.enabled_libraries = libs
+    row.learning_status = learning_status
+    row.updated_by = admin.id
+    db.commit()
+    db.refresh(row)
+
+    return serialize_batch_access_row(batch, row)
 
 
 @router.delete("/batches/{batch_id}")

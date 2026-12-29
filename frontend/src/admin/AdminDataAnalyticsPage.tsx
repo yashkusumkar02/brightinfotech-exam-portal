@@ -25,6 +25,7 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import { BatchAnalyticsAccessModal } from '../components/BatchAnalyticsAccessModal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import { Modal } from '../components/Modal';
@@ -34,6 +35,7 @@ import { Batch, Student } from '../types';
 
 type AdminTab =
   | 'overview'
+  | 'access'
   | 'curriculum'
   | 'generator'
   | 'questions'
@@ -132,14 +134,23 @@ export const AdminDataAnalyticsPage: React.FC = () => {
   });
   const [dsFile, setDsFile] = useState<File | null>(null);
 
-  // Student Detail Modal
+  // Student Detail Modal & Access Control Report
   const [progressBatch, setProgressBatch] = useState('');
   const [studentDetail, setStudentDetail] = useState<any | null>(null);
+  const [accessOverview, setAccessOverview] = useState<any | null>(null);
+  const [accessModalBatch, setAccessModalBatch] = useState<{ id: string; name: string } | null>(null);
+  const [overrideForm, setOverrideForm] = useState({
+    student_id: '',
+    override_mode: 'grant' as 'grant' | 'restrict' | 'inherit',
+    enabled_libraries: ['python_foundation', 'numpy'] as string[],
+    reason: '',
+  });
+  const [savingOverride, setSavingOverride] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, cr, qs, ps, ds, pg, fb, gl, bt, st] = await Promise.all([
+      const [ov, cr, qs, ps, ds, pg, fb, gl, bt, st, ao] = await Promise.all([
         apiRequest<any>('/admin/analytics/overview'),
         apiRequest<any[]>('/admin/analytics/courses'),
         apiRequest<any[]>('/admin/analytics/questions'),
@@ -150,6 +161,7 @@ export const AdminDataAnalyticsPage: React.FC = () => {
         apiRequest<any[]>('/admin/analytics/generation-logs'),
         apiRequest<Batch[]>('/admin/batches').catch(() => []),
         apiRequest<Student[]>('/admin/students').catch(() => []),
+        apiRequest<any>('/admin/analytics/access-overview').catch(() => null),
       ]);
       setOverview(ov);
       setCourses(cr || []);
@@ -161,6 +173,7 @@ export const AdminDataAnalyticsPage: React.FC = () => {
       setGenLogs(gl || []);
       setBatches(bt || []);
       setStudents(st || []);
+      setAccessOverview(ao);
 
       if (cr?.length > 0 && !genForm.course_id) {
         const firstCourse = cr[0];
@@ -527,6 +540,7 @@ export const AdminDataAnalyticsPage: React.FC = () => {
 
   const navTabs: { id: AdminTab; label: string; icon: any }[] = [
     { id: 'overview', label: 'Analytics Overview', icon: BarChart3 },
+    { id: 'access', label: 'Batch & Student Access', icon: ShieldCheck },
     { id: 'curriculum', label: 'Courses, Modules & Topics', icon: BookOpen },
     { id: 'generator', label: 'AI Question Generator', icon: Sparkles },
     { id: 'questions', label: `Question Bank (${questions.length})`, icon: Layers },
@@ -660,6 +674,275 @@ export const AdminDataAnalyticsPage: React.FC = () => {
                 <div className="font-bold text-orange-700">4. Track Batch Mastery</div>
                 <p className="text-neutral-600 mt-1">Spot struggling topics &amp; export CSV performance reports.</p>
               </button>
+            </div>
+          </div>
+
+          {accessOverview?.summary && (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-xs font-bold uppercase text-orange-600">Batch-Wise Visibility Control</div>
+                <div className="text-sm font-bold text-neutral-900">
+                  {accessOverview.summary.enabled_batches} of {accessOverview.summary.total_batches} batches enabled •{' '}
+                  {accessOverview.summary.total_eligible_students} eligible students
+                </div>
+                <p className="text-xs text-neutral-500">
+                  {accessOverview.summary.not_started_batches} batch(es) not started •{' '}
+                  {accessOverview.summary.individually_granted_students} granted •{' '}
+                  {accessOverview.summary.individually_restricted_students} restricted
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('access')}
+                className="inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white px-4 py-2 text-xs font-semibold"
+              >
+                <ShieldCheck className="w-4 h-4 text-orange-400" /> Manage Batch &amp; Student Access
+              </button>
+            </div>
+          )}
+        </div>
+      ) : tab === 'access' ? (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="rounded-2xl border border-neutral-200 bg-white p-4">
+              <div className="text-[11px] font-bold uppercase text-neutral-500">Total Batches</div>
+              <div className="mt-1 text-2xl font-bold text-neutral-900">{accessOverview?.summary?.total_batches ?? batches.length}</div>
+            </div>
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4">
+              <div className="text-[11px] font-bold uppercase text-emerald-700">DA Enabled</div>
+              <div className="mt-1 text-2xl font-bold text-emerald-700">{accessOverview?.summary?.enabled_batches ?? 0}</div>
+            </div>
+            <div className="rounded-2xl border border-neutral-200 bg-white p-4">
+              <div className="text-[11px] font-bold uppercase text-neutral-500">Not Started</div>
+              <div className="mt-1 text-2xl font-bold text-neutral-700">{accessOverview?.summary?.not_started_batches ?? 0}</div>
+            </div>
+            <div className="rounded-2xl border border-orange-200 bg-orange-50/50 p-4">
+              <div className="text-[11px] font-bold uppercase text-orange-700">Eligible Students</div>
+              <div className="mt-1 text-2xl font-bold text-orange-600">{accessOverview?.summary?.total_eligible_students ?? 0}</div>
+            </div>
+            <div className="rounded-2xl border border-sky-200 bg-sky-50/40 p-4">
+              <div className="text-[11px] font-bold uppercase text-sky-700">Indiv. Granted</div>
+              <div className="mt-1 text-2xl font-bold text-sky-700">{accessOverview?.summary?.individually_granted_students ?? 0}</div>
+            </div>
+            <div className="rounded-2xl border border-rose-200 bg-rose-50/40 p-4">
+              <div className="text-[11px] font-bold uppercase text-rose-700">Indiv. Restricted</div>
+              <div className="mt-1 text-2xl font-bold text-rose-700">{accessOverview?.summary?.individually_restricted_students ?? 0}</div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-neutral-200">
+              <h2 className="text-sm font-bold text-neutral-900">Batch-Wise Data Analytics Access Report</h2>
+              <p className="text-xs text-neutral-500">Students in disabled batches do not see the Data Analytics Practice tab or dashboard modules.</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-neutral-50 text-neutral-600">
+                  <tr>
+                    <th className="text-left px-4 py-2.5">Batch</th>
+                    <th className="text-left px-4 py-2.5">Data Analytics Access</th>
+                    <th className="text-left px-4 py-2.5">Status</th>
+                    <th className="text-left px-4 py-2.5">Enabled Libraries</th>
+                    <th className="text-left px-4 py-2.5">Eligible Students</th>
+                    <th className="px-4 py-2.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-100">
+                  {(accessOverview?.batches || []).map((br: any) => (
+                    <tr key={br.batch_id} className="hover:bg-orange-50/20">
+                      <td className="px-4 py-3 font-bold text-neutral-900">
+                        {br.batch_name}
+                        <span className="block text-[11px] font-normal text-neutral-500">{br.course_name}</span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className={`px-2.5 py-0.5 rounded-full font-bold ${br.is_enabled ? 'bg-emerald-100 text-emerald-700' : 'bg-neutral-200 text-neutral-700'}`}>
+                          {br.is_enabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 capitalize font-semibold text-neutral-700">
+                        {String(br.learning_status || 'not_started').replace(/_/g, ' ')}
+                      </td>
+                      <td className="px-4 py-3">
+                        {br.is_enabled && (br.enabled_libraries || []).length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {br.enabled_libraries.map((lib: string) => (
+                              <span key={lib} className="px-2 py-0.5 rounded bg-orange-50 text-orange-800 font-bold uppercase text-[10px]">
+                                {lib.replace('_', ' ')}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-neutral-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-semibold">
+                        {br.eligible_students} / {br.total_students}
+                        {(br.restricted_students > 0 || br.granted_students > 0) && (
+                          <span className="block text-[10px] text-neutral-500">
+                            +{br.granted_students} granted / -{br.restricted_students} restricted
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setAccessModalBatch({ id: br.batch_id, name: br.batch_name })}
+                          className="rounded-lg bg-orange-600 hover:bg-orange-700 text-white px-3 py-1.5 font-semibold"
+                        >
+                          Configure Permissions
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="grid lg:grid-cols-12 gap-5">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!overrideForm.student_id) {
+                  showToast('Select a student first.', 'error');
+                  return;
+                }
+                setSavingOverride(true);
+                try {
+                  await apiRequest(`/admin/analytics/students/${overrideForm.student_id}/access`, {
+                    method: 'PUT',
+                    body: JSON.stringify(overrideForm),
+                  });
+                  showToast('Individual student access override saved.', 'success');
+                  setOverrideForm((f) => ({ ...f, student_id: '', reason: '' }));
+                  await loadAll();
+                } catch (err: any) {
+                  showToast(err.message || 'Failed to save student override', 'error');
+                } finally {
+                  setSavingOverride(false);
+                }
+              }}
+              className="lg:col-span-5 rounded-2xl border border-neutral-200 bg-white p-5 space-y-3 text-xs"
+            >
+              <h3 className="text-sm font-bold text-neutral-900">Set Individual Student Override</h3>
+              <p className="text-neutral-500">
+                1. Explicit restriction overrides batch access. 2. Explicit grant unlocks access even if student&apos;s batch is disabled.
+              </p>
+              <div>
+                <label className="block font-bold mb-1">Student</label>
+                <select
+                  required
+                  value={overrideForm.student_id}
+                  onChange={(e) => setOverrideForm({ ...overrideForm, student_id: e.target.value })}
+                  className="w-full rounded-xl border border-neutral-300 px-3 py-2"
+                >
+                  <option value="">-- Select Student --</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.full_name} ({s.student_code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold mb-1">Permission Mode</label>
+                <select
+                  value={overrideForm.override_mode}
+                  onChange={(e) => setOverrideForm({ ...overrideForm, override_mode: e.target.value as any })}
+                  className="w-full rounded-xl border border-neutral-300 px-3 py-2"
+                >
+                  <option value="grant">Explicitly Grant Access</option>
+                  <option value="restrict">Explicitly Restrict / Revoke Access</option>
+                  <option value="inherit">Reset to Batch Default (Inherit)</option>
+                </select>
+              </div>
+              {overrideForm.override_mode === 'grant' && (
+                <div>
+                  <label className="block font-bold mb-1">Granted Libraries</label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {['python_foundation', 'numpy', 'pandas', 'matplotlib', 'seaborn'].map((lib) => (
+                      <label key={lib} className="flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2 py-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={overrideForm.enabled_libraries.includes(lib)}
+                          onChange={() =>
+                            setOverrideForm((prev) => ({
+                              ...prev,
+                              enabled_libraries: prev.enabled_libraries.includes(lib)
+                                ? prev.enabled_libraries.filter((x) => x !== lib)
+                                : [...prev.enabled_libraries, lib],
+                            }))
+                          }
+                        />
+                        <span className="uppercase text-[10px] font-bold">{lib.replace('_', ' ')}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="block font-bold mb-1">Reason (Optional)</label>
+                <input
+                  value={overrideForm.reason}
+                  onChange={(e) => setOverrideForm({ ...overrideForm, reason: e.target.value })}
+                  placeholder="e.g. Fast-track learner / temporary restriction"
+                  className="w-full rounded-xl border border-neutral-300 px-3 py-2"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingOverride}
+                className="w-full rounded-xl bg-orange-600 hover:bg-orange-700 text-white py-2 font-semibold"
+              >
+                {savingOverride ? 'Saving Override...' : 'Save Student Override'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 rounded-2xl border border-neutral-200 bg-white overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-neutral-200 font-bold text-sm text-neutral-900">
+                Active Student Overrides ({(accessOverview?.student_overrides || []).length})
+              </div>
+              {(accessOverview?.student_overrides || []).length === 0 ? (
+                <div className="p-8 text-center text-xs text-neutral-500">
+                  No individual student overrides active. All students follow their batch permissions.
+                </div>
+              ) : (
+                <div className="divide-y divide-neutral-100">
+                  {accessOverview.student_overrides.map((ov: any) => (
+                    <div key={ov.student_id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-bold text-neutral-900">{ov.full_name}</span>{' '}
+                        <span className="font-mono text-neutral-500">({ov.student_code})</span>
+                        <div className="text-[11px] text-neutral-500">
+                          Batches: {(ov.batches || []).map((b: any) => b.name).join(', ') || 'None'}
+                          {ov.reason ? ` • ${ov.reason}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full font-bold uppercase text-[10px] ${
+                            ov.override_mode === 'grant' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {ov.override_mode === 'grant' ? 'Granted' : 'Restricted'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            apiRequest(`/admin/analytics/students/${ov.student_id}/access`, {
+                              method: 'PUT',
+                              body: JSON.stringify({ override_mode: 'inherit' }),
+                            }).then(() => loadAll())
+                          }
+                          className="rounded-lg border border-neutral-200 px-2.5 py-1 font-semibold hover:bg-neutral-50"
+                        >
+                          Reset to Batch
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -2058,6 +2341,13 @@ export const AdminDataAnalyticsPage: React.FC = () => {
         danger
         onConfirm={handleDeleteQuestion}
         onCancel={() => setDeleteQTarget(null)}
+      />
+
+      <BatchAnalyticsAccessModal
+        batchId={accessModalBatch?.id || null}
+        batchName={accessModalBatch?.name}
+        onClose={() => setAccessModalBatch(null)}
+        onSaved={loadAll}
       />
     </div>
   );

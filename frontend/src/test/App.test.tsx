@@ -2301,7 +2301,18 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
           ok: true,
           status: 200,
           headers: new Headers({ 'content-type': 'application/json' }),
-          json: async () => ({ id: 'stu-da1', student_code: 'BIT-DA1', full_name: 'DA Learner' }),
+          json: async () => ({
+            id: 'stu-da1',
+            student_code: 'BIT-DA1',
+            full_name: 'DA Learner',
+            data_analytics_access: {
+              has_access: true,
+              access_source: 'batch_enabled',
+              override_mode: 'inherit',
+              learning_status: 'learning',
+              enabled_libraries: ['numpy'],
+            },
+          }),
         });
       }
       if (url.includes('/student/analytics/dashboard')) {
@@ -2405,5 +2416,75 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Prev Step/i }));
     expect(await screen.findByText('Step 1 of 2')).toBeInTheDocument();
+  });
+
+  it('hides Data Analytics Practice tab for disabled batches and blocks direct URL access', async () => {
+    localStorage.setItem('bit_token', 'fake-stu-disabled');
+    localStorage.setItem('bit_role', 'student');
+
+    const disabledAccess = {
+      has_access: false,
+      access_source: 'batch_disabled',
+      override_mode: 'inherit',
+      learning_status: 'not_started',
+      enabled_libraries: [],
+    };
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            id: 'stu-b4',
+            student_code: 'BIT-B4',
+            full_name: 'Batch 4 Learner',
+            data_analytics_access: disabledAccess,
+          }),
+        });
+      }
+      if (url.includes('/student/dashboard')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            student: {
+              id: 'stu-b4',
+              student_code: 'BIT-B4',
+              username: 'stu_b4',
+              full_name: 'Batch 4 Learner',
+              email: 'b4@example.com',
+              batches: [{ id: 'b4', name: 'Batch 4' }],
+              data_analytics_access: disabledAccess,
+            },
+            data_analytics_access: disabledAccess,
+            upcoming_exams: [],
+            available_exams: [],
+            completed_exams: [],
+            results: [],
+          }),
+        });
+      }
+      if (url.includes('/student/analytics/dashboard')) {
+        return Promise.resolve({
+          ok: false,
+          status: 403,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ detail: 'Data Analytics Practice is not enabled for your batch or account.' }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/student/dashboard');
+    expect((await screen.findAllByText('Batch 4 Learner')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('Data Analytics Practice')).not.toBeInTheDocument();
+
+    // Direct URL visit must show Access Restricted, never the Data Analytics curriculum
+    renderWithRoute('/student/data-analytics');
+    expect(await screen.findByText('Access Restricted')).toBeInTheDocument();
+    expect(screen.queryByText(/Open Lessons & Practice/i)).not.toBeInTheDocument();
   });
 });

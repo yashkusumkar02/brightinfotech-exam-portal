@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import { AnalyticsStepVisualizer } from '../components/AnalyticsStepVisualizer';
+import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { apiRequest } from '../services/api';
 
@@ -39,10 +40,12 @@ const MODULE_STATUS_BADGE: Record<string, string> = {
 };
 
 export const StudentDataAnalyticsPage: React.FC = () => {
+  const { user, loading: authLoading } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
+  const [accessDeniedReason, setAccessDeniedReason] = useState<string | null>(null);
   const [dash, setDash] = useState<any>(null);
   const [activeModule, setActiveModule] = useState<any | null>(null);
   const [loadingModule, setLoadingModule] = useState(false);
@@ -56,19 +59,28 @@ export const StudentDataAnalyticsPage: React.FC = () => {
 
   const loadDashboard = async () => {
     setLoading(true);
+    setAccessDeniedReason(null);
     try {
       const res = await apiRequest<any>('/student/analytics/dashboard');
       setDash(res);
     } catch (err: any) {
-      showToast(err.message || 'Failed to load Data Analytics dashboard', 'error');
+      const msg = err?.message || 'Data Analytics Practice is not enabled for your batch or account.';
+      setAccessDeniedReason(msg);
+      showToast(msg, 'error');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    if (authLoading) return;
+    if (user?.data_analytics_access && !user.data_analytics_access.has_access) {
+      setAccessDeniedReason('Data Analytics Practice is not enabled for your batch or account.');
+      setLoading(false);
+      return;
+    }
     loadDashboard();
-  }, []);
+  }, [authLoading, user?.id, user?.data_analytics_access?.has_access]);
 
   const runVisualDemo = async (codeToRun: string) => {
     if (!codeToRun.trim()) return;
@@ -119,7 +131,26 @@ export const StudentDataAnalyticsPage: React.FC = () => {
     }
   };
 
-  if (loading) return <LoadingSpinner label="Loading Data Analytics Practice..." />;
+  if (loading || authLoading) return <LoadingSpinner label="Loading Data Analytics Practice..." />;
+
+  if (accessDeniedReason) {
+    return (
+      <div className="max-w-xl mx-auto mt-10 rounded-2xl border border-rose-200 bg-white p-8 shadow-sm text-center space-y-4">
+        <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h1 className="text-xl font-bold text-neutral-900">Access Restricted</h1>
+        <p className="text-sm text-neutral-600">{accessDeniedReason}</p>
+        <button
+          type="button"
+          onClick={() => navigate('/student/dashboard')}
+          className="inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white px-5 py-2.5 text-xs font-semibold"
+        >
+          <ArrowLeft className="w-4 h-4" /> Return to Dashboard
+        </button>
+      </div>
+    );
+  }
 
   if (activeModule) {
     const lesson = activeModule.lessons?.[0];

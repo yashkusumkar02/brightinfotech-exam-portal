@@ -79,8 +79,9 @@ export const StudentDataAnalyticsWorkspacePage: React.FC = () => {
         setStdinInput(res.question.example_input || '');
       })
       .catch((err) => {
-        showToast(err.message || 'Unable to open Data Analytics exercise', 'error');
-        navigate('/student/data-analytics');
+        const msg = err?.message || 'Unable to open Data Analytics exercise';
+        showToast(msg, 'error');
+        navigate(msg.toLowerCase().includes('batch') || msg.toLowerCase().includes('not enabled') ? '/student/dashboard' : '/student/data-analytics');
       })
       .finally(() => setLoading(false));
   }, [questionId]);

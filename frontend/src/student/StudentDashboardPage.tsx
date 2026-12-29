@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  Database,
   Eye,
   FileCheck2,
   FileDown,
@@ -16,8 +17,10 @@ import {
   User,
 } from 'lucide-react';
 import { LoadingSpinner } from '../components/LoadingSpinner';
+import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { apiRequest, downloadPdfWithAuth } from '../services/api';
+import { DataAnalyticsAccessInfo } from '../types';
 
 interface ExamCard {
   id: string;
@@ -54,7 +57,9 @@ interface DashboardResponse {
     full_name: string;
     email: string;
     batches: { id: string; name: string }[];
+    data_analytics_access?: DataAnalyticsAccessInfo;
   };
+  data_analytics_access?: DataAnalyticsAccessInfo;
   upcoming_exams: ExamCard[];
   available_exams: ExamCard[];
   completed_exams: ExamCard[];
@@ -97,6 +102,7 @@ interface ProfileSummary {
 }
 
 export const StudentDashboardPage: React.FC = () => {
+  const { user, refreshUser } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const [data, setData] = useState<DashboardResponse | null>(null);
@@ -114,6 +120,10 @@ export const StudentDashboardPage: React.FC = () => {
         setData(dash);
         setVizHistory(Array.isArray(history) ? history : []);
         setProfileSummary(prof);
+        const serverHasDa = Boolean(dash?.data_analytics_access?.has_access ?? dash?.student?.data_analytics_access?.has_access);
+        if (user && Boolean(user.data_analytics_access?.has_access) !== serverHasDa) {
+          refreshUser();
+        }
       })
       .catch((err) => showToast(err.message || 'Failed to load dashboard', 'error'))
       .finally(() => setLoading(false));
@@ -273,8 +283,12 @@ export const StudentDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Three Core Independent Modules */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      {/* Core Independent Modules (Data Analytics appears ONLY when enabled for the student's batch/grant) */}
+      <div
+        className={`grid grid-cols-1 md:grid-cols-2 ${
+          data.data_analytics_access?.has_access ? 'xl:grid-cols-4' : 'lg:grid-cols-3'
+        } gap-5`}
+      >
         <div className="rounded-2xl bg-white border border-neutral-200 hover:border-orange-300 p-6 shadow-sm flex flex-col justify-between gap-4 transition">
           <div className="space-y-2">
             <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
@@ -346,6 +360,37 @@ export const StudentDashboardPage: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {data.data_analytics_access?.has_access && (
+          <div className="rounded-2xl bg-white border border-orange-200 hover:border-orange-400 p-6 shadow-sm flex flex-col justify-between gap-4 transition">
+            <div className="space-y-2">
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-orange-50 text-orange-700 text-xs font-semibold">
+                <Database className="w-3.5 h-3.5" /> Module 4 • Data Analytics
+              </div>
+              <h2 className="text-lg font-bold text-neutral-900">Data Analytics Practice</h2>
+              <p className="text-sm text-neutral-600">
+                Learn Python arrays, NumPy, Pandas tables, and visual charts step by step with guided exercises.
+              </p>
+              {(data.data_analytics_access.enabled_libraries || []).length > 0 && (
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {data.data_analytics_access.enabled_libraries.map((lib) => (
+                    <span key={lib} className="px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 text-[10px] font-bold uppercase">
+                      {lib.replace('_', ' ')}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={() => navigate('/student/data-analytics')}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#F06418] hover:bg-orange-700 text-white px-4 py-2.5 text-xs font-semibold shadow-sm transition"
+              >
+                <Database className="w-4 h-4" /> Open Data Analytics <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Available Exams */}

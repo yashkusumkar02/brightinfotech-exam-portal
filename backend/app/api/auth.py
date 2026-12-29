@@ -17,6 +17,7 @@ from app.security.auth import (
     verify_password,
 )
 from app.security.rate_limit import enforce_rate_limit, rate_limiter
+from app.services.analytics_access_service import resolve_student_analytics_access
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -117,6 +118,7 @@ def student_login(payload: StudentLoginRequest, request: Request, db: Session = 
     ))
     db.commit()
     token = create_access_token(student.id, "student", student.email)
+    da_access = resolve_student_analytics_access(db, student)
     return TokenResponse(
         access_token=token,
         role="student",
@@ -126,6 +128,7 @@ def student_login(payload: StudentLoginRequest, request: Request, db: Session = 
             "username": student.username,
             "email": student.email,
             "full_name": student.full_name,
+            "data_analytics_access": da_access,
         },
     )
 
@@ -136,8 +139,9 @@ def get_admin_me(admin: Admin = Depends(get_current_admin)):
 
 
 @router.get("/student/me")
-def get_student_me(student: Student = Depends(get_current_student)):
+def get_student_me(student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
     batches = [{"id": link.batch.id, "name": link.batch.name} for link in student.batch_links if link.batch]
+    da_access = resolve_student_analytics_access(db, student)
     return {
         "id": student.id,
         "student_code": student.student_code,
@@ -145,6 +149,7 @@ def get_student_me(student: Student = Depends(get_current_student)):
         "email": student.email,
         "full_name": student.full_name,
         "batches": batches,
+        "data_analytics_access": da_access,
         "role": "student",
     }
 

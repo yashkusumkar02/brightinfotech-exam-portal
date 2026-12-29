@@ -1373,3 +1373,29 @@ class AnalyticsValidationResult(Base):
     validation_summary: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     error_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AnalyticsBatchAccess(Base):
+    __tablename__ = "analytics_batch_access"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    batch_id: Mapped[str] = mapped_column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    learning_status: Mapped[str] = mapped_column(String(40), default="not_started", nullable=False)
+    enabled_libraries: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsStudentAccess(Base):
+    __tablename__ = "analytics_student_access"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    override_mode: Mapped[str] = mapped_column(String(20), default="inherit", nullable=False)
+    enabled_libraries: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

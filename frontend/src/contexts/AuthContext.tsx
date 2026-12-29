@@ -8,6 +8,7 @@ interface AuthContextValue {
   loading: boolean;
   loginAdmin: (email: string, password: string) => Promise<void>;
   loginStudent: (identifier: string, password: string) => Promise<void>;
+  refreshUser: () => Promise<void>;
   logout: () => void;
 }
 
@@ -17,6 +18,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<AuthUser | null>(null);
   const [role, setRole] = useState<UserRole | null>(null);
   const [loading, setLoading] = useState(true);
+
+  const refreshUser = async () => {
+    const token = localStorage.getItem('bit_token');
+    const savedRole = localStorage.getItem('bit_role') as UserRole | null;
+    if (!token || !savedRole) return;
+    const mePath = savedRole === 'admin' ? '/auth/admin/me' : '/auth/student/me';
+    try {
+      const profile = await apiRequest<AuthUser & { role: UserRole }>(mePath);
+      setUser(profile);
+      setRole(savedRole);
+    } catch {
+      // Keep existing state
+    }
+  };
 
   useEffect(() => {
     const token = localStorage.getItem('bit_token');
@@ -70,7 +85,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   return (
-    <AuthContext.Provider value={{ user, role, loading, loginAdmin, loginStudent, logout }}>
+    <AuthContext.Provider value={{ user, role, loading, loginAdmin, loginStudent, refreshUser, logout }}>
       {children}
     </AuthContext.Provider>
   );

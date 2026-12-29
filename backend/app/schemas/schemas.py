@@ -72,6 +72,9 @@ class BatchOut(BaseModel):
     start_date: Optional[date]
     is_active: bool
     student_count: int = 0
+    analytics_enabled: bool = False
+    analytics_status: str = "not_started"
+    analytics_libraries: List[str] = Field(default_factory=list)
     created_at: datetime
 
 

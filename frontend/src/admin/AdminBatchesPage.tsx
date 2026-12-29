@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { BatchAssignButton } from './BatchAssignButton';
-import { BarChart2, Edit3, Layers, Plus, Trash2 } from 'lucide-react';
+import { BarChart2, Database, Edit3, Layers, Plus, Trash2 } from 'lucide-react';
+import { BatchAnalyticsAccessModal } from '../components/BatchAnalyticsAccessModal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LoadingSpinner } from '../components/LoadingSpinner';
 import { Modal } from '../components/Modal';
@@ -17,6 +18,7 @@ export const AdminBatchesPage: React.FC = () => {
   const [form, setForm] = useState({ name: '', course_name: 'Python Programming', description: '', start_date: '' });
   const [deleteTarget, setDeleteTarget] = useState<Batch | null>(null);
   const [perf, setPerf] = useState<any>(null);
+  const [accessBatch, setAccessBatch] = useState<Batch | null>(null);
 
   const loadBatches = useCallback(async () => {
     setLoading(true);
@@ -138,15 +140,49 @@ export const AdminBatchesPage: React.FC = () => {
                   </span>
                 </div>
                 {b.description && <p className="mt-3 text-xs text-slate-600 dark:text-slate-400">{b.description}</p>}
+
+                {/* Batch-wise Data Analytics Learning Access Status */}
+                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-500">Data Analytics:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold capitalize ${
+                        b.analytics_enabled
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {b.analytics_enabled ? `Enabled • ${(b.analytics_status || 'learning').replace(/_/g, ' ')}` : 'Disabled • Not Started'}
+                    </span>
+                  </div>
+                  {b.analytics_enabled && (b.analytics_libraries || []).length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {(b.analytics_libraries || []).map((lib) => (
+                        <span key={lib} className="px-1.5 py-0.5 rounded bg-orange-50 text-orange-700 text-[10px] font-bold uppercase">
+                          {lib.replace('_', ' ')}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              <div className="mt-5 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <button
-                  onClick={() => viewPerformance(b)}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:underline"
-                >
-                  <BarChart2 className="w-3.5 h-3.5" /> Performance
-                </button>
+              <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => viewPerformance(b)}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:underline"
+                  >
+                    <BarChart2 className="w-3.5 h-3.5" /> Performance
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAccessBatch(b)}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:underline"
+                  >
+                    <Database className="w-3.5 h-3.5" /> Learning Module Access
+                  </button>
+                </div>
                 <div className="flex gap-1">
                   <button onClick={() => openEdit(b)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600">
                     <Edit3 className="w-4 h-4" />
@@ -248,6 +284,13 @@ export const AdminBatchesPage: React.FC = () => {
         danger
         onConfirm={handleDelete}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <BatchAnalyticsAccessModal
+        batchId={accessBatch?.id || null}
+        batchName={accessBatch?.name}
+        onClose={() => setAccessBatch(null)}
+        onSaved={loadBatches}
       />
     </div>
   );

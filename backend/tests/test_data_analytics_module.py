@@ -128,6 +128,23 @@ def test_analytics_scenarios_1_to_8_complete_end_to_end():
     hdr5 = _student_headers("da_stu_5", "PassWord123!")
     hdr2 = _student_headers("da_stu_2", "PassWord123!")
 
+    # All new batches default to Data Analytics DISABLED until explicitly enabled by Admin
+    assert client.get("/api/v1/student/analytics/dashboard", headers=hdr5).status_code == 403
+    assert client.get("/api/v1/student/analytics/dashboard", headers=hdr2).status_code == 403
+
+    # Admin enables Data Analytics for Batch 5 (keeping Batch 2 disabled)
+    enable_b5 = client.put(
+        f"/api/v1/admin/batches/{b5['id']}/analytics-access",
+        headers=admin_hdrs,
+        json={
+            "is_enabled": True,
+            "learning_status": "learning",
+            "enabled_libraries": ["python_foundation", "numpy", "pandas", "matplotlib", "seaborn"],
+        },
+    )
+    assert enable_b5.status_code == 200, enable_b5.text
+    assert enable_b5.json()["is_enabled"] is True
+
     # Load seeded curriculum & verify Pandas starts LOCKED (Scenario 3)
     courses = client.get("/api/v1/admin/analytics/courses", headers=admin_hdrs).json()
     assert len(courses) >= 1
@@ -293,8 +310,7 @@ def test_analytics_scenarios_1_to_8_complete_end_to_end():
     # Batch 5 student CAN access; Batch 2 student CANNOT access!
     dash5 = client.get("/api/v1/student/analytics/dashboard", headers=hdr5).json()
     assert any(ps["id"] == pset_id for ps in dash5["practice_sets"])
-    dash2 = client.get("/api/v1/student/analytics/dashboard", headers=hdr2).json()
-    assert not any(ps["id"] == pset_id for ps in dash2["practice_sets"])
+    assert client.get("/api/v1/student/analytics/dashboard", headers=hdr2).status_code == 403
     assert client.get(f"/api/v1/student/analytics/questions/{q_reshape_id}", headers=hdr2).status_code == 403
 
     # Verify visual execution tracer returns real ndarray structure (Section 11)
@@ -556,3 +572,201 @@ def test_analytics_live_step_by_step_tracer():
     assert df_step2["missing_counts"]["marks"] == 1
     clean_step3 = next(v for v in pd_steps[2]["visual_objects"] if v["name"] == "clean")
     assert clean_step3["missing_counts"]["marks"] == 0
+
+
+def test_batch_wise_and_student_wise_analytics_visibility_acceptance():
+    """Verify all 8 acceptance criteria for batch-wise & student-wise Data Analytics visibility."""
+    admin_hdrs = _admin_headers()
+
+    b5_new = client.post("/api/v1/admin/batches", headers=admin_hdrs, json={"name": "Batch 5 Vis", "course_name": "Python"}).json()
+    b4_new = client.post("/api/v1/admin/batches", headers=admin_hdrs, json={"name": "Batch 4 Vis", "course_name": "Python"}).json()
+
+    st_b5_a = client.post("/api/v1/admin/students", headers=admin_hdrs, json={
+        "full_name": "B5 Learner A",
+        "username": "vis_b5_a",
+        "email": "vis_b5_a@example.com",
+        "password": "PassWord123!",
+        "batch_ids": [b5_new["id"]],
+    }).json()["student"]
+    st_b5_b = client.post("/api/v1/admin/students", headers=admin_hdrs, json={
+        "full_name": "B5 Learner B",
+        "username": "vis_b5_b",
+        "email": "vis_b5_b@example.com",
+        "password": "PassWord123!",
+        "batch_ids": [b5_new["id"]],
+    }).json()["student"]
+    st_b4_a = client.post("/api/v1/admin/students", headers=admin_hdrs, json={
+        "full_name": "B4 Learner A",
+        "username": "vis_b4_a",
+        "email": "vis_b4_a@example.com",
+        "password": "PassWord123!",
+        "batch_ids": [b4_new["id"]],
+    }).json()["student"]
+    st_b4_b = client.post("/api/v1/admin/students", headers=admin_hdrs, json={
+        "full_name": "B4 Learner B",
+        "username": "vis_b4_b",
+        "email": "vis_b4_b@example.com",
+        "password": "PassWord123!",
+        "batch_ids": [b4_new["id"]],
+    }).json()["student"]
+
+    h_b5a = _student_headers("vis_b5_a", "PassWord123!")
+    h_b5b = _student_headers("vis_b5_b", "PassWord123!")
+    h_b4a = _student_headers("vis_b4_a", "PassWord123!")
+    h_b4b = _student_headers("vis_b4_b", "PassWord123!")
+
+    # Criterion 1 & 2: New batches default to disabled; enabling NumPy for Batch 5 enables ONLY Batch 5 students
+    assert client.get("/api/v1/auth/student/me", headers=h_b4a).json()["data_analytics_access"]["has_access"] is False
+    assert client.get("/api/v1/student/dashboard", headers=h_b4a).json()["data_analytics_access"]["has_access"] is False
+
+    en = client.put(
+        f"/api/v1/admin/batches/{b5_new['id']}/analytics-access",
+        headers=admin_hdrs,
+        json={"is_enabled": True, "learning_status": "learning", "enabled_libraries": ["numpy"]},
+    )
+    assert en.status_code == 200
+    assert client.get("/api/v1/auth/student/me", headers=h_b5a).json()["data_analytics_access"]["has_access"] is True
+    assert client.get("/api/v1/auth/student/me", headers=h_b5b).json()["data_analytics_access"]["has_access"] is True
+    assert client.get("/api/v1/auth/student/me", headers=h_b4a).json()["data_analytics_access"]["has_access"] is False
+
+    # Check Admin modules: publish Array Creation (NumPy) + Pandas Series (Pandas)
+    course = client.get("/api/v1/admin/analytics/courses", headers=admin_hdrs).json()[0]
+    np_mod = next(m for m in course["modules"] if "Array Creation" in m["title"])
+    pd_mod = next(m for m in course["modules"] if m["library"] == "pandas")
+
+    client.put(
+        f"/api/v1/admin/analytics/modules/{np_mod['id']}",
+        headers=admin_hdrs,
+        json={
+            "course_id": course["id"],
+            "title": np_mod["title"],
+            "library": np_mod["library"],
+            "stage_number": np_mod["stage_number"],
+            "sort_order": np_mod["sort_order"],
+            "description": np_mod["description"],
+            "is_published": True,
+            "is_archived": False,
+            "published_levels": ["learn_understand", "guided_coding"],
+        },
+    )
+    client.put(
+        f"/api/v1/admin/analytics/modules/{pd_mod['id']}",
+        headers=admin_hdrs,
+        json={
+            "course_id": course["id"],
+            "title": pd_mod["title"],
+            "library": pd_mod["library"],
+            "stage_number": pd_mod["stage_number"],
+            "sort_order": pd_mod["sort_order"],
+            "description": pd_mod["description"],
+            "is_published": True,
+            "is_archived": False,
+            "published_levels": ["learn_understand"],
+        },
+    )
+
+    # Criterion 3 & 4: Batch 5 accesses NumPy (200), Pandas remains HIDDEN & 403 until enabled for Batch 5!
+    assert client.get(f"/api/v1/student/analytics/modules/{np_mod['id']}", headers=h_b5a).status_code == 200
+    assert client.get(f"/api/v1/student/analytics/modules/{pd_mod['id']}", headers=h_b5a).status_code == 403
+    dash_b5a = client.get("/api/v1/student/analytics/dashboard", headers=h_b5a).json()
+    assert not any(m["library"] == "pandas" for m in dash_b5a["modules"])
+
+    # Separately enable Pandas for Batch 5 -> now Pandas becomes accessible
+    client.put(
+        f"/api/v1/admin/batches/{b5_new['id']}/analytics-access",
+        headers=admin_hdrs,
+        json={"is_enabled": True, "learning_status": "learning", "enabled_libraries": ["numpy", "pandas"]},
+    )
+    assert client.get(f"/api/v1/student/analytics/modules/{pd_mod['id']}", headers=h_b5a).status_code == 200
+
+    # Criterion 5: Grant individual access to ONE student in Batch 4 (st_b4_a); st_b4_b remains denied
+    client.put(
+        f"/api/v1/admin/analytics/students/{st_b4_a['id']}/access",
+        headers=admin_hdrs,
+        json={"override_mode": "grant", "enabled_libraries": ["numpy"], "reason": "Fast track"},
+    )
+    assert client.get("/api/v1/auth/student/me", headers=h_b4a).json()["data_analytics_access"]["has_access"] is True
+    assert client.get("/api/v1/student/analytics/dashboard", headers=h_b4a).status_code == 200
+    assert client.get("/api/v1/student/analytics/dashboard", headers=h_b4b).status_code == 403
+
+    # Criterion 6 & 7: Restrict ONE student in Batch 5 (st_b5_b); loses access to ALL analytics endpoints (403)
+    client.put(
+        f"/api/v1/admin/analytics/students/{st_b5_b['id']}/access",
+        headers=admin_hdrs,
+        json={"override_mode": "restrict", "reason": "Temporary hold"},
+    )
+    assert client.get("/api/v1/auth/student/me", headers=h_b5b).json()["data_analytics_access"]["has_access"] is False
+    assert client.get("/api/v1/student/analytics/dashboard", headers=h_b5b).status_code == 403
+    assert client.get(f"/api/v1/student/analytics/modules/{np_mod['id']}", headers=h_b5b).status_code == 403
+    assert client.post("/api/v1/student/analytics/visualize", headers=h_b5b, json={"code": "print(1)"}).status_code == 403
+
+    # Verify Admin Visibility Report metrics
+    report = client.get("/api/v1/admin/analytics/access-overview", headers=admin_hdrs).json()
+    assert report["summary"]["enabled_batches"] >= 1
+    assert report["summary"]["individually_granted_students"] >= 1
+    assert report["summary"]["individually_restricted_students"] >= 1
+
+    # Criterion 8: Create & submit exercise in Batch 5, disable Batch 5 -> 403, re-enable -> progress preserved!
+    topic_id = np_mod["topics"][0]["id"]
+    client.put(f"/api/v1/admin/analytics/topics/{topic_id}/status", headers=admin_hdrs, json={"status": "taught"})
+    q_vis_resp = client.post(
+        "/api/v1/admin/analytics/questions",
+        headers=admin_hdrs,
+        json={
+            "course_id": course["id"],
+            "module_id": np_mod["id"],
+            "topic_id": topic_id,
+            "library": "numpy",
+            "practice_level": "guided_coding",
+            "question_type": "guided_coding",
+            "difficulty": "easy",
+            "title": "Preserve Progress Test",
+            "question_text": "Create and print NumPy array [2, 3].",
+            "starter_code": "import numpy as np\n",
+            "reference_solution": "import numpy as np\nprint(np.array([2, 3]))\n",
+            "eval_mode": "whitespace",
+            "test_cases": [{"input_data": "", "expected_output": "[2 3]", "is_hidden": False}],
+            "status": "published",
+        },
+    )
+    assert q_vis_resp.status_code == 201, q_vis_resp.text
+    q_vis = q_vis_resp.json()
+    pset_vis = client.post(
+        "/api/v1/admin/analytics/practice-sets",
+        headers=admin_hdrs,
+        json={
+            "title": "Preservation Lab",
+            "course_id": course["id"],
+            "module_id": np_mod["id"],
+            "library": "numpy",
+            "practice_level": "guided_coding",
+            "question_ids": [q_vis["id"]],
+            "status": "published",
+            "batch_ids": [b5_new["id"]],
+        },
+    ).json()
+    assert pset_vis["status"] == "published"
+
+    sub_res = client.post(
+        f"/api/v1/student/analytics/questions/{q_vis['id']}/submit",
+        headers=h_b5a,
+        json={"code": "import numpy as np\nprint(np.array([2, 3]))\n"},
+    ).json()
+    assert sub_res["is_correct"] is True
+
+    # Disable Batch 5 -> st_b5_a blocked (403)
+    client.put(
+        f"/api/v1/admin/batches/{b5_new['id']}/analytics-access",
+        headers=admin_hdrs,
+        json={"is_enabled": False, "learning_status": "not_started", "enabled_libraries": []},
+    )
+    assert client.get("/api/v1/student/analytics/dashboard", headers=h_b5a).status_code == 403
+
+    # Re-enable Batch 5 -> completed_questions == 1 is preserved!
+    client.put(
+        f"/api/v1/admin/batches/{b5_new['id']}/analytics-access",
+        headers=admin_hdrs,
+        json={"is_enabled": True, "learning_status": "learning", "enabled_libraries": ["numpy"]},
+    )
+    dash_restored = client.get("/api/v1/student/analytics/dashboard", headers=h_b5a).json()
+    assert dash_restored["summary"]["completed_questions"] >= 1

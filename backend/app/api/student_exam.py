@@ -57,6 +57,7 @@ from app.security.auth import (
     verify_exam_session_token,
 )
 from app.security.rate_limit import enforce_rate_limit, rate_limiter
+from app.services.analytics_access_service import resolve_student_analytics_access
 from app.services.exam_lifecycle import compute_attempt_hard_expiry, sync_expired_exams
 from app.services.paper_generation_service import revalidate_exam_question_row
 
@@ -393,6 +394,8 @@ def get_student_dashboard(
         if link.batch is not None
     ]
 
+    da_access = resolve_student_analytics_access(db, student)
+
     return {
         "student": {
             "id": student.id,
@@ -401,7 +404,9 @@ def get_student_dashboard(
             "full_name": student.full_name,
             "email": student.email,
             "batches": batches,
+            "data_analytics_access": da_access,
         },
+        "data_analytics_access": da_access,
         "upcoming_exams": upcoming,
         "available_exams": available,
         "completed_exams": completed,

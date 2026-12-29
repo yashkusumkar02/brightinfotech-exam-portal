@@ -80,9 +80,11 @@ export const StudentLayout: React.FC = () => {
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {studentNavItems.map((item) => {
-            const Icon = item.icon;
-            return (
+          {studentNavItems
+            .filter((item) => item.to !== '/student/data-analytics' || Boolean(user?.data_analytics_access?.has_access))
+            .map((item) => {
+              const Icon = item.icon;
+              return (
               <NavLink
                 key={item.to}
                 to={item.to}

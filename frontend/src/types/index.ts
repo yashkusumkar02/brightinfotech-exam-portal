@@ -1,5 +1,14 @@
 export type UserRole = 'admin' | 'student';
 
+export interface DataAnalyticsAccessInfo {
+  has_access: boolean;
+  access_source: string;
+  override_mode: 'inherit' | 'grant' | 'restrict';
+  learning_status: string;
+  enabled_libraries: string[];
+  reason?: string | null;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -7,6 +16,7 @@ export interface AuthUser {
   username?: string;
   student_code?: string;
   batches?: { id: string; name: string }[];
+  data_analytics_access?: DataAnalyticsAccessInfo;
 }
 
 export interface Batch {
@@ -17,6 +27,9 @@ export interface Batch {
   start_date?: string | null;
   is_active: boolean;
   student_count: number;
+  analytics_enabled?: boolean;
+  analytics_status?: string;
+  analytics_libraries?: string[];
   created_at: string;
 }
 

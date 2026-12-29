@@ -37,6 +37,7 @@ from app.models.models import (
 from app.security.auth import get_current_student
 from app.security.rate_limit import enforce_rate_limit
 from app.services.ai_provider_manager import get_ordered_provider_chain
+from app.services.analytics_access_service import require_student_analytics_access, resolve_student_analytics_access
 from app.services.analytics_seed_service import seed_default_analytics_curriculum
 
 router = APIRouter(prefix="/student/analytics", tags=["Student Data Analytics"])
@@ -77,7 +78,11 @@ def _is_set_assigned_and_open(db: Session, pset: AnalyticsPracticeSet, student_i
     return False
 
 
-def _accessible_practice_sets(db: Session, student_id: str) -> List[AnalyticsPracticeSet]:
+def _accessible_practice_sets(
+    db: Session,
+    student_id: str,
+    allowed_libraries: Optional[set[str]] = None,
+) -> List[AnalyticsPracticeSet]:
     batch_ids = _student_batch_ids(db, student_id)
     published_sets = (
         db.query(AnalyticsPracticeSet)
@@ -85,16 +90,26 @@ def _accessible_practice_sets(db: Session, student_id: str) -> List[AnalyticsPra
         .order_by(AnalyticsPracticeSet.created_at.desc())
         .all()
     )
-    return [ps for ps in published_sets if _is_set_assigned_and_open(db, ps, student_id, batch_ids)]
+    out = []
+    for ps in published_sets:
+        if allowed_libraries is not None and (ps.library or "").strip().lower() not in allowed_libraries:
+            continue
+        if _is_set_assigned_and_open(db, ps, student_id, batch_ids):
+            out.append(ps)
+    return out
 
 
-def _accessible_module_ids(db: Session, student_id: str, assigned_sets: List[AnalyticsPracticeSet]) -> set[str]:
+def _accessible_module_ids(
+    db: Session,
+    student_id: str,
+    assigned_sets: List[AnalyticsPracticeSet],
+    allowed_libraries: Optional[set[str]] = None,
+) -> set[str]:
     mod_ids = {ps.module_id for ps in assigned_sets if ps.module_id}
-    # A published module whose course is published and has no draft lock is open for conceptual reading too,
-    # OR if practice sets govern module unlock, require mod.is_published AND (in mod_ids OR has published lessons without set restriction)
     published_mods = db.query(AnalyticsModule).filter(AnalyticsModule.is_published.is_(True), AnalyticsModule.is_archived.is_(False)).all()
     for m in published_mods:
-        # Scenario 3: Module must explicitly have is_published=True; if it has any practice sets assigned to other batches ONLY, keep it hidden from unassigned batches unless published openly
+        if allowed_libraries is not None and (m.library or "").strip().lower() not in allowed_libraries:
+            continue
         total_sets_for_mod = db.query(AnalyticsPracticeSet).filter(AnalyticsPracticeSet.module_id == m.id, AnalyticsPracticeSet.status == "published").count()
         if total_sets_for_mod == 0 or m.id in mod_ids:
             mod_ids.add(m.id)
@@ -110,10 +125,20 @@ def _student_can_access_question(db: Session, q: AnalyticsQuestion, student_id: 
     if not pset:
         return False, None
     eff_mod_id = pset.module_id or q.module_id
+    eff_lib = (q.library or pset.library or "").strip().lower()
     if eff_mod_id:
         mod = db.query(AnalyticsModule).filter(AnalyticsModule.id == eff_mod_id).first()
         if not mod or not mod.is_published or mod.is_archived:
             return False, None
+        eff_lib = (mod.library or eff_lib or "").strip().lower()
+
+    stu = db.query(Student).filter(Student.id == student_id).first()
+    access = resolve_student_analytics_access(db, stu)
+    if not access["has_access"]:
+        return False, None
+    if eff_lib and eff_lib not in set(access.get("enabled_libraries") or []):
+        return False, None
+
     batch_ids = _student_batch_ids(db, student_id)
     if not _is_set_assigned_and_open(db, pset, student_id, batch_ids):
         return False, None
@@ -240,11 +265,14 @@ class AnalyticsFeedbackIn(BaseModel):
 
 @router.get("/dashboard")
 def student_analytics_dashboard(student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
+    access = require_student_analytics_access(db, student)
+    allowed_libs = set(access.get("enabled_libraries") or [])
+
     if not db.query(AnalyticsCourse.id).first():
         seed_default_analytics_curriculum(db)
-    assigned_sets = _accessible_practice_sets(db, student.id)
+    assigned_sets = _accessible_practice_sets(db, student.id, allowed_libs)
     set_ids = [s.id for s in assigned_sets]
-    open_mod_ids = _accessible_module_ids(db, student.id, assigned_sets)
+    open_mod_ids = _accessible_module_ids(db, student.id, assigned_sets, allowed_libs)
 
     # All published/assigned questions ONLY
     all_questions = (
@@ -276,6 +304,8 @@ def student_analytics_dashboard(student: Student = Depends(get_current_student),
     for c in courses:
         mods = db.query(AnalyticsModule).filter(AnalyticsModule.course_id == c.id, AnalyticsModule.is_archived.is_(False)).order_by(AnalyticsModule.sort_order.asc()).all()
         for m in mods:
+            if (m.library or "").strip().lower() not in allowed_libs:
+                continue
             is_open = m.is_published and (m.id in open_mod_ids)
             mod_qs = [q for q in all_questions if q.module_id == m.id] if is_open else []
             done_cnt = sum(1 for q in mod_qs if attempts.get(q.id) and attempts[q.id].status == "completed")
@@ -408,6 +438,7 @@ def student_analytics_dashboard(student: Student = Depends(get_current_student),
         })
 
     return {
+        "access": access,
         "summary": {
             "total_assigned_questions": len(all_questions),
             "completed_questions": completed_q_total,
@@ -436,12 +467,16 @@ def student_analytics_dashboard(student: Student = Depends(get_current_student),
 
 @router.get("/modules/{module_id}")
 def student_get_analytics_module(module_id: str, student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
+    access = require_student_analytics_access(db, student)
     mod = db.query(AnalyticsModule).filter(AnalyticsModule.id == module_id).first()
     if not mod or not mod.is_published or mod.is_archived:
         raise HTTPException(status_code=403, detail="This module is currently locked by your instructor.")
+    require_student_analytics_access(db, student, library=mod.library)
+    allowed_libs = set(access.get("enabled_libraries") or [])
 
-    assigned_sets = [ps for ps in _accessible_practice_sets(db, student.id) if ps.module_id == module_id]
-    open_mod_ids = _accessible_module_ids(db, student.id, _accessible_practice_sets(db, student.id))
+    all_open_sets = _accessible_practice_sets(db, student.id, allowed_libs)
+    assigned_sets = [ps for ps in all_open_sets if ps.module_id == module_id]
+    open_mod_ids = _accessible_module_ids(db, student.id, all_open_sets, allowed_libs)
     if module_id not in open_mod_ids:
         raise HTTPException(status_code=403, detail="You do not have an assigned published practice set for this module.")
 
@@ -519,13 +554,14 @@ def student_get_analytics_module(module_id: str, student: Student = Depends(get_
 
 
 @router.post("/lessons/{lesson_id}/predict-check")
-def student_check_lesson_predict(lesson_id: str, payload: PredictCheckIn, _student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
+def student_check_lesson_predict(lesson_id: str, payload: PredictCheckIn, student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
     l = db.query(AnalyticsLesson).filter(AnalyticsLesson.id == lesson_id).first()
     if not l:
         raise HTTPException(status_code=404, detail="Lesson not found.")
     mod = db.query(AnalyticsModule).filter(AnalyticsModule.id == l.module_id).first()
     if not mod or not mod.is_published:
         raise HTTPException(status_code=403, detail="Module is locked.")
+    require_student_analytics_access(db, student, library=mod.library)
     correct = payload.selected_answer.strip() == (l.predict_answer or "").strip()
     return {
         "is_correct": correct,
@@ -537,6 +573,7 @@ def student_check_lesson_predict(lesson_id: str, payload: PredictCheckIn, _stude
 @router.post("/visualize", dependencies=[Depends(enforce_rate_limit("analytics_viz", 40))])
 def student_visualize_analytics_code(payload: VisualizeExecuteIn, student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
     """Execute real Python/NumPy/Pandas snippet and return real 1D/2D ndarray, DataFrame & chart visual structures."""
+    require_student_analytics_access(db, student)
     ds_map = None
     if payload.dataset_id:
         ds = db.query(AnalyticsDataset).filter(AnalyticsDataset.id == payload.dataset_id, AnalyticsDataset.is_published.is_(True)).first()
@@ -675,6 +712,7 @@ def student_get_analytics_question(question_id: str, student: Student = Depends(
 
 @router.get("/datasets/{dataset_id}/download")
 def student_download_dataset(dataset_id: str, student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
+    require_student_analytics_access(db, student)
     ds = db.query(AnalyticsDataset).filter(AnalyticsDataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found.")
@@ -1032,6 +1070,7 @@ def student_analytics_ai_tutor(question_id: str, payload: AnalyticsTutorIn, stud
 
 @router.post("/feedback", status_code=201)
 def student_submit_analytics_feedback(payload: AnalyticsFeedbackIn, student: Student = Depends(get_current_student), db: Session = Depends(get_db)):
+    require_student_analytics_access(db, student)
     fb = AnalyticsFeedback(
         question_id=payload.question_id,
         practice_set_id=payload.practice_set_id,
