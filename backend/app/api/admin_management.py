@@ -628,28 +628,17 @@ def get_batch_analytics_access(
     access_info = serialize_batch_access_row(batch, ba)
 
     student_ids = [ln.student_id for ln in batch.student_links]
-    students = db.query(Student).filter(Student.id.in_(student_ids)).order_by(Student.full_name.asc()).all() if student_ids else []
-    student_rows = []
-    for st in students:
-        eff = resolve_student_analytics_access(db, st)
-        student_rows.append({
-            "id": st.id,
-            "student_code": st.student_code,
-            "full_name": st.full_name,
-            "username": st.username,
-            "is_active": st.is_active,
-            "override_mode": eff["override_mode"],
-            "has_access": eff["has_access"],
-            "access_source": eff["access_source"],
-            "enabled_libraries": eff["enabled_libraries"],
-            "reason": eff.get("reason"),
-        })
+    active_count = (
+        db.query(Student).filter(Student.id.in_(student_ids), Student.is_active.is_(True)).count()
+        if student_ids
+        else 0
+    )
 
     return {
         **access_info,
         "available_libraries": CORE_ANALYTICS_MODULES + [{"id": "projects", "label": "Real-World Projects"}],
         "learning_statuses": sorted(VALID_BATCH_LEARNING_STATUSES),
-        "students": student_rows,
+        "active_student_count": active_count,
     }
 
 

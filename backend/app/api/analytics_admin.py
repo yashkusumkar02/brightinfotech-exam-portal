@@ -1672,58 +1672,10 @@ def admin_student_analytics_detail(student_id: str, _admin: Admin = Depends(get_
     }
 
 
-class StudentAccessOverrideIn(BaseModel):
-    override_mode: Literal["inherit", "grant", "restrict"]
-    enabled_libraries: Optional[List[str]] = None
-    reason: Optional[str] = Field(default=None, max_length=255)
-
-
 @router.get("/access-overview")
 def admin_analytics_access_overview(_admin: Admin = Depends(get_current_admin), db: Session = Depends(get_db)):
-    """Batch-wise and individual student Data Analytics visibility report."""
+    """Batch-wise Data Analytics visibility report."""
     return build_admin_analytics_access_report(db)
-
-
-@router.put("/students/{student_id}/access")
-def admin_set_student_analytics_access(
-    student_id: str,
-    payload: StudentAccessOverrideIn,
-    admin: Admin = Depends(get_current_admin),
-    db: Session = Depends(get_db),
-):
-    """Set explicit per-student Data Analytics override (inherit, grant, restrict) without losing progress."""
-    stu = db.query(Student).filter(Student.id == student_id).first()
-    if not stu:
-        raise HTTPException(status_code=404, detail="Student not found.")
-
-    row = db.query(AnalyticsStudentAccess).filter(AnalyticsStudentAccess.student_id == student_id).first()
-    if payload.override_mode == "inherit":
-        if row:
-            db.delete(row)
-            db.commit()
-        return {
-            "student_id": stu.id,
-            "data_analytics_access": resolve_student_analytics_access(db, stu),
-        }
-
-    if not row:
-        row = AnalyticsStudentAccess(student_id=stu.id)
-        db.add(row)
-    row.override_mode = payload.override_mode
-    row.enabled_libraries = (
-        normalize_analytics_libraries(payload.enabled_libraries)
-        if payload.override_mode == "grant" and payload.enabled_libraries is not None
-        else (row.enabled_libraries or [])
-    )
-    row.reason = (payload.reason or "").strip() or None
-    row.updated_by = admin.id
-    db.commit()
-    db.refresh(row)
-
-    return {
-        "student_id": stu.id,
-        "data_analytics_access": resolve_student_analytics_access(db, stu),
-    }
 
 
 @router.get("/reports/export")

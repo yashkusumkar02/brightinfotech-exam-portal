@@ -1,11 +1,11 @@
-"""Central permission resolver for batch-wise and student-wise Data Analytics access control.
+"""Central permission resolver for direct batch-wise Data Analytics access control.
 
-Precedence rules:
+Rules:
 1. Inactive student accounts never have access.
-2. Explicit individual student restriction (`override_mode == 'restrict'`) overrides batch access -> DENIED.
-3. Explicit individual student grant (`override_mode == 'grant'`) grants access even when batch is disabled -> ALLOWED.
-4. Otherwise (`override_mode == 'inherit'` or no row), access follows active batch permissions (`AnalyticsBatchAccess.is_enabled`).
-All batches default to disabled (`is_enabled=False`, `learning_status='not_started'`) unless explicitly enabled by an admin.
+2. Access is controlled directly at the batch level (`AnalyticsBatchAccess`):
+   - A student can see Data Analytics Practice if and only if at least one of their active batches has Data Analytics enabled (`is_enabled=True`).
+   - Allowed libraries are the union of `enabled_libraries` across the student's enabled active batches.
+3. All existing and newly created batches default to disabled (`is_enabled=False`, `learning_status='not_started'`) until explicitly enabled by an admin.
 """
 
 from typing import Any, Dict, List, Optional, Sequence
@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 
 from app.models.models import (
     AnalyticsBatchAccess,
-    AnalyticsStudentAccess,
     Batch,
     BatchStudent,
     Student,
@@ -103,28 +102,19 @@ def resolve_student_analytics_access(
     db: Session,
     student: Optional[Student],
     *,
-    prefetched_override: Optional[AnalyticsStudentAccess] = None,
     prefetched_batch_access_by_id: Optional[Dict[str, AnalyticsBatchAccess]] = None,
     prefetched_active_batch_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve effective Data Analytics tab visibility & allowed libraries for one student."""
+    """Resolve effective Data Analytics tab visibility & allowed libraries directly from active batch permissions."""
     if not student or not getattr(student, "is_active", False):
         return {
             "has_access": False,
             "access_source": "inactive_student",
-            "override_mode": "inherit",
             "learning_status": "not_started",
             "enabled_libraries": [],
             "eligible_batch_ids": [],
             "reason": "Student account is inactive.",
         }
-
-    override = (
-        prefetched_override
-        if prefetched_override is not None
-        else db.query(AnalyticsStudentAccess).filter(AnalyticsStudentAccess.student_id == student.id).first()
-    )
-    override_mode = (override.override_mode if override else "inherit") or "inherit"
 
     if prefetched_active_batch_ids is not None:
         active_batch_ids = list(prefetched_active_batch_ids)
@@ -137,19 +127,6 @@ def resolve_student_analytics_access(
         )
         active_batch_ids = [r[0] for r in rows]
 
-    # 1. Explicit restriction overrides any enabled batch
-    if override_mode == "restrict":
-        return {
-            "has_access": False,
-            "access_source": "student_restricted",
-            "override_mode": "restrict",
-            "learning_status": "restricted",
-            "enabled_libraries": [],
-            "eligible_batch_ids": [],
-            "reason": override.reason if override else "Restricted by administrator.",
-        }
-
-    # Resolve active enabled batch permissions
     enabled_batch_rows: List[AnalyticsBatchAccess] = []
     if active_batch_ids:
         if prefetched_batch_access_by_id is not None:
@@ -175,26 +152,10 @@ def resolve_student_analytics_access(
 
     batch_libs = [lib for lib in LIBRARY_ORDER if lib in batch_libs_set]
 
-    # 2. Explicit individual student grant provides access even if batch is disabled
-    if override_mode == "grant":
-        explicit_libs = normalize_analytics_libraries(override.enabled_libraries if override else [])
-        effective_libs = explicit_libs or batch_libs or [m["id"] for m in CORE_ANALYTICS_MODULES]
-        return {
-            "has_access": True,
-            "access_source": "student_granted",
-            "override_mode": "grant",
-            "learning_status": best_status if enabled_batch_rows else "learning",
-            "enabled_libraries": effective_libs,
-            "eligible_batch_ids": [b.batch_id for b in enabled_batch_rows],
-            "reason": override.reason if override else "Individually granted by administrator.",
-        }
-
-    # 3. Standard batch-level access
     if enabled_batch_rows:
         return {
             "has_access": True,
             "access_source": "batch_enabled",
-            "override_mode": "inherit",
             "learning_status": best_status,
             "enabled_libraries": batch_libs,
             "eligible_batch_ids": [b.batch_id for b in enabled_batch_rows],
@@ -204,7 +165,6 @@ def resolve_student_analytics_access(
     return {
         "has_access": False,
         "access_source": "batch_disabled",
-        "override_mode": "inherit",
         "learning_status": "not_started",
         "enabled_libraries": [],
         "eligible_batch_ids": [],
@@ -218,12 +178,12 @@ def require_student_analytics_access(
     *,
     library: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Enforce backend 403 rejection whenever student lacks Data Analytics or specific library permission."""
+    """Enforce backend 403 rejection whenever student's batches lack Data Analytics or specific library permission."""
     access = resolve_student_analytics_access(db, student)
     if not access["has_access"]:
         raise HTTPException(
             status_code=403,
-            detail="Data Analytics Practice is not enabled for your batch or account.",
+            detail="Data Analytics Practice is not enabled for your batch.",
         )
     if library:
         clean_lib = library.strip().lower()
@@ -237,31 +197,32 @@ def require_student_analytics_access(
 
 
 def build_admin_analytics_access_report(db: Session) -> Dict[str, Any]:
-    """Compute batch-wise & student-override visibility summary for Admin Data Analytics Management."""
+    """Compute batch-wise Data Analytics visibility summary for Admin Management."""
     batches = db.query(Batch).order_by(Batch.name.asc()).all()
-    students = db.query(Student).filter(Student.is_active.is_(True)).order_by(Student.full_name.asc()).all()
+    active_students = db.query(Student).filter(Student.is_active.is_(True)).all()
+    active_student_ids = {s.id for s in active_students}
     links = db.query(BatchStudent).all()
     batch_access_rows = {row.batch_id: row for row in db.query(AnalyticsBatchAccess).all()}
-    student_overrides = {row.student_id: row for row in db.query(AnalyticsStudentAccess).all()}
 
     active_batch_ids_all = {b.id for b in batches if b.is_active}
     batch_student_map: Dict[str, List[str]] = {}
     student_batch_ids: Dict[str, List[str]] = {}
-    batch_name_map = {b.id: b.name for b in batches}
     for ln in links:
+        if ln.student_id not in active_student_ids:
+            continue
         batch_student_map.setdefault(ln.batch_id, []).append(ln.student_id)
         if ln.batch_id in active_batch_ids_all:
             student_batch_ids.setdefault(ln.student_id, []).append(ln.batch_id)
 
-    effective_by_student: Dict[str, Dict[str, Any]] = {}
-    for st in students:
-        effective_by_student[st.id] = resolve_student_analytics_access(
+    effective_by_student: Dict[str, Dict[str, Any]] = {
+        st.id: resolve_student_analytics_access(
             db,
             st,
-            prefetched_override=student_overrides.get(st.id),
             prefetched_batch_access_by_id=batch_access_rows,
             prefetched_active_batch_ids=student_batch_ids.get(st.id, []),
         )
+        for st in active_students
+    }
 
     batch_rows = []
     enabled_batches_count = 0
@@ -270,49 +231,15 @@ def build_admin_analytics_access_report(db: Session) -> Dict[str, Any]:
         info = serialize_batch_access_row(b, ba)
         if info["is_enabled"]:
             enabled_batches_count += 1
-        member_ids = [sid for sid in batch_student_map.get(b.id, []) if sid in effective_by_student]
-        eligible_in_batch = sum(1 for sid in member_ids if effective_by_student[sid]["has_access"])
-        restricted_in_batch = sum(
-            1 for sid in member_ids if student_overrides.get(sid) and student_overrides[sid].override_mode == "restrict"
-        )
-        granted_in_batch = sum(
-            1 for sid in member_ids if student_overrides.get(sid) and student_overrides[sid].override_mode == "grant"
-        )
+        member_ids = batch_student_map.get(b.id, [])
+        eligible_in_batch = sum(1 for sid in member_ids if effective_by_student.get(sid, {}).get("has_access"))
         batch_rows.append({
             **info,
             "course_name": b.course_name,
             "is_batch_active": b.is_active,
             "total_students": len(member_ids),
             "eligible_students": eligible_in_batch,
-            "restricted_students": restricted_in_batch,
-            "granted_students": granted_in_batch,
         })
-
-    student_map = {s.id: s for s in students}
-    override_rows = []
-    granted_total = 0
-    restricted_total = 0
-    for st in students:
-        ov = student_overrides.get(st.id)
-        eff = effective_by_student[st.id]
-        if ov and ov.override_mode in ("grant", "restrict"):
-            if ov.override_mode == "grant":
-                granted_total += 1
-            else:
-                restricted_total += 1
-            raw_b_ids = [ln.batch_id for ln in links if ln.student_id == st.id]
-            override_rows.append({
-                "student_id": st.id,
-                "student_code": st.student_code,
-                "full_name": st.full_name,
-                "username": st.username,
-                "batches": [{"id": bid, "name": batch_name_map.get(bid, "")} for bid in raw_b_ids if bid in batch_name_map],
-                "override_mode": ov.override_mode,
-                "enabled_libraries": normalize_analytics_libraries(ov.enabled_libraries),
-                "reason": ov.reason,
-                "effective_has_access": eff["has_access"],
-                "updated_at": ov.updated_at.isoformat() if ov.updated_at else None,
-            })
 
     total_eligible_students = sum(1 for eff in effective_by_student.values() if eff["has_access"])
 
@@ -322,11 +249,8 @@ def build_admin_analytics_access_report(db: Session) -> Dict[str, Any]:
             "enabled_batches": enabled_batches_count,
             "not_started_batches": len(batches) - enabled_batches_count,
             "total_eligible_students": total_eligible_students,
-            "individually_granted_students": granted_total,
-            "individually_restricted_students": restricted_total,
         },
         "available_libraries": CORE_ANALYTICS_MODULES + [{"id": "projects", "label": "Real-World Projects"}],
         "learning_statuses": sorted(VALID_BATCH_LEARNING_STATUSES),
         "batches": batch_rows,
-        "student_overrides": override_rows,
     }
