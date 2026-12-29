@@ -11,6 +11,7 @@ import { LoginPage } from './pages/LoginPage';
 import { AdminArchivedExamsPage } from './admin/AdminArchivedExamsPage';
 import { AdminAuditLogsPage } from './admin/AdminAuditLogsPage';
 import { AdminBatchesPage } from './admin/AdminBatchesPage';
+import { AdminDataAnalyticsPage } from './admin/AdminDataAnalyticsPage';
 import { AdminExamReportsPage } from './admin/AdminExamReportsPage';
 import { AdminExamsPage } from './admin/AdminExamsPage';
 import { AdminOverviewPage } from './admin/AdminOverviewPage';
@@ -24,6 +25,8 @@ import { StudentExamPrecheckPage } from './exam/StudentExamPrecheckPage';
 import { StudentExamRoomPage } from './exam/StudentExamRoomPage';
 import { CodeVisualizerPage } from './student/CodeVisualizerPage';
 import { StudentDashboardPage } from './student/StudentDashboardPage';
+import { StudentDataAnalyticsPage } from './student/StudentDataAnalyticsPage';
+import { StudentDataAnalyticsWorkspacePage } from './student/StudentDataAnalyticsWorkspacePage';
 import { StudentExamsPage } from './student/StudentExamsPage';
 import { StudentPracticeArenaPage } from './student/StudentPracticeArenaPage';
 import { StudentPracticeWorkspacePage } from './student/StudentPracticeWorkspacePage';
@@ -66,6 +69,7 @@ export const AppRoutes: React.FC = () => (
       <Route path="batches" element={<AdminBatchesPage />} />
       <Route path="visualizer-analytics" element={<AdminVisualizerAnalyticsPage />} />
       <Route path="practice" element={<AdminPracticePage />} />
+      <Route path="data-analytics" element={<AdminDataAnalyticsPage />} />
       <Route path="exams" element={<AdminExamsPage />} />
       <Route path="questions" element={<AdminQuestionBankPage />} />
       <Route path="archived-exams" element={<AdminArchivedExamsPage />} />
@@ -89,6 +93,8 @@ export const AppRoutes: React.FC = () => (
       <Route path="visualizer" element={<CodeVisualizerPage />} />
       <Route path="practice" element={<StudentPracticeArenaPage />} />
       <Route path="practice/:questionId" element={<StudentPracticeWorkspacePage />} />
+      <Route path="data-analytics" element={<StudentDataAnalyticsPage />} />
+      <Route path="data-analytics/workspace/:questionId" element={<StudentDataAnalyticsWorkspacePage />} />
       <Route path="exams" element={<StudentExamsPage />} />
       <Route path="exams/:examId" element={<StudentExamPrecheckPage />} />
       <Route path="results" element={<StudentResultsListPage />} />

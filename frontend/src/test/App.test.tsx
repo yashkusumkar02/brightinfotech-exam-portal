@@ -2243,4 +2243,167 @@ describe('BrightInfoTech Exam Portal Frontend', () => {
     });
     expect(bulkDeletePayload.question_ids).toEqual(['pq-d1', 'pq-d2']);
   });
+
+  it('renders Data Analytics Management for Admin and Data Analytics Practice + Workspace for Student', async () => {
+    localStorage.setItem('bit_token', 'fake-admin-jwt');
+    localStorage.setItem('bit_role', 'admin');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/admin/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'adm-1', email: 'admin@brightinfotech.com', full_name: 'Admin' }),
+        });
+      }
+      if (url.includes('/admin/analytics/overview')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            metadata: { libraries: [{ id: 'numpy', label: 'NumPy' }], practice_levels: [], question_types: [], topic_statuses: [] },
+            counts: { courses: 1, modules_total: 12, modules_published: 1, topics_total: 14, topics_taught: 3, questions_total: 2, questions_published: 1, practice_sets_total: 1, practice_sets_published: 1, datasets_total: 7, submissions_total: 4, open_feedback: 0 },
+          }),
+        });
+      }
+      if (url.includes('/admin/analytics/courses')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => [{ id: 'c1', title: 'Python for Data Analytics', description: 'Course', modules: [] }],
+        });
+      }
+      if (url.includes('/admin/analytics/progress')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ summary: {}, topic_performance: [], batch_performance: [], student_rows: [] }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => [] });
+    }) as any;
+
+    renderWithRoute('/admin/data-analytics');
+    expect((await screen.findAllByText('Data Analytics Management')).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Instructor Safety & Curriculum Control Workflow/i)).toBeInTheDocument();
+
+    // Verify Student Data Analytics Dashboard & Locked Pandas Module
+    localStorage.setItem('bit_token', 'fake-stu-jwt');
+    localStorage.setItem('bit_role', 'student');
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/student/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ id: 'stu-da1', student_code: 'BIT-DA1', full_name: 'DA Learner' }),
+        });
+      }
+      if (url.includes('/student/analytics/dashboard')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            summary: { total_assigned_questions: 2, completed_questions: 1, pending_questions: 1, correct_answers: 1, incorrect_answers: 0, practice_streak: 1 },
+            modules: [
+              { id: 'm-np', title: 'Module 5: Reshaping Arrays', library: 'numpy', stage_number: 2, description: 'Reshape arrays.', status: 'in_progress', is_accessible: true, total_questions: 2, completed_questions: 1 },
+              { id: 'm-pd', title: 'Stage 3A: Pandas Series', library: 'pandas', stage_number: 3, description: 'Locked.', status: 'locked', is_accessible: false, total_questions: 0, completed_questions: 0 },
+            ],
+            practice_sets: [],
+            topic_mastery: [],
+            recommendations: [],
+          }),
+        });
+      }
+      if (url.includes('/student/analytics/modules/m-np')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            module: { id: 'm-np', title: 'Module 5: Reshaping Arrays', library: 'numpy', stage_number: 2, description: 'Reshape arrays.' },
+            taught_topics: [{ id: 't1', name: 'reshape()' }],
+            lessons: [
+              {
+                id: 'l1',
+                title: 'Reshaping 1D Arrays into 2D Grids',
+                concept_what: 'Changes shape cleanly.',
+                concept_why: 'Prepares rows and cols.',
+                analogy: 'Eggs into cartons.',
+                example_code: 'import numpy as np\narr = np.arange(1, 7)\ngrid = arr.reshape(2, 3)\nprint(grid)',
+                line_explanations: [],
+                mistakes: [],
+              },
+            ],
+            questions: [],
+            practice_sets: [],
+          }),
+        });
+      }
+      if (url.includes('/student/analytics/visualize')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            status: 'completed',
+            stdout: '[[1 2 3]\n [4 5 6]]\n',
+            visual_objects: [],
+            charts: [],
+            steps: [
+              {
+                step_index: 1,
+                line_number: 2,
+                code_line: 'arr = np.arange(1, 7)',
+                operation_tag: 'arange',
+                changed_vars: ['arr'],
+                highlights: [],
+                stdout: '',
+                visual_objects: [{ name: 'arr', kind: 'ndarray', shape: [6], ndim: 1, size: 6, dtype: 'int64', data: [1, 2, 3, 4, 5, 6], changed: true }],
+                teacher_explanation: 'Created 1D NumPy array arr with 6 numbers.',
+              },
+              {
+                step_index: 2,
+                line_number: 3,
+                code_line: 'grid = arr.reshape(2, 3)',
+                operation_tag: 'reshape',
+                changed_vars: ['grid'],
+                highlights: [],
+                stdout: '',
+                visual_objects: [
+                  { name: 'arr', kind: 'ndarray', shape: [6], ndim: 1, size: 6, dtype: 'int64', data: [1, 2, 3, 4, 5, 6], changed: false },
+                  { name: 'grid', kind: 'ndarray', shape: [2, 3], ndim: 2, size: 6, dtype: 'int64', data: [[1, 2, 3], [4, 5, 6]], changed: true },
+                ],
+                teacher_explanation: 'Rearranged arr into 2 rows x 3 columns in grid.',
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) });
+    }) as any;
+
+    renderWithRoute('/student/data-analytics');
+    expect(await screen.findByText(/Data Analytics Learning & Practice/i)).toBeInTheDocument();
+    expect(screen.getByText('Module 5: Reshaping Arrays')).toBeInTheDocument();
+    expect(screen.getByText(/Locked by Instructor/i)).toBeInTheDocument();
+
+    // Open unlocked module & step through live step-by-step Data Visualizer
+    fireEvent.click(screen.getByRole('button', { name: /Open Lessons & Practice/i }));
+    expect(await screen.findByText('Step 1 of 2')).toBeInTheDocument();
+    expect(screen.getByText('Created 1D NumPy array arr with 6 numbers.')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Next Step/i }));
+    expect(await screen.findByText('Step 2 of 2')).toBeInTheDocument();
+    expect(screen.getByText('Reshaped 1D→2D')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Prev Step/i }));
+    expect(await screen.findByText('Step 1 of 2')).toBeInTheDocument();
+  });
 });

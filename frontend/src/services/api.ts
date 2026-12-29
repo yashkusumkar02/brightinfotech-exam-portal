@@ -58,6 +58,7 @@ export async function apiRequest<T>(
   if (
     contentType.includes('application/pdf') ||
     contentType.includes('spreadsheetml') ||
+    contentType.includes('text/csv') ||
     contentType.includes('application/octet-stream')
   ) {
     return (await response.blob()) as unknown as T;

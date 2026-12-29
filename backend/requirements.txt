@@ -16,3 +16,7 @@ python-multipart>=0.0.17
 reportlab>=4.2.5
 psycopg[binary]>=3.2.3
 python-dotenv>=1.0.1
+numpy>=1.26.4
+pandas>=2.2.2
+matplotlib>=3.9.0
+seaborn>=0.13.2

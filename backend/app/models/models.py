@@ -890,3 +890,486 @@ class PracticeFeedback(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     question: Mapped["PracticeQuestion"] = relationship("PracticeQuestion", back_populates="feedbacks")
+
+
+# =====================================================================
+# DRISHTI DATA ANALYTICS LEARNING & PRACTICE MODULE MODELS
+# =====================================================================
+
+
+class AnalyticsCourse(Base):
+    __tablename__ = "analytics_courses"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    modules: Mapped[list["AnalyticsModule"]] = relationship(
+        "AnalyticsModule", back_populates="course", cascade="all, delete-orphan", order_by="AnalyticsModule.sort_order"
+    )
+
+
+class AnalyticsModule(Base):
+    __tablename__ = "analytics_modules"
+    __table_args__ = (UniqueConstraint("course_id", "slug", name="uq_analytics_module_slug"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    course_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    slug: Mapped[str] = mapped_column(String(120), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    library: Mapped[str] = mapped_column(String(60), default="numpy", nullable=False, index=True)
+    stage_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    published_levels: Mapped[list] = mapped_column(JSON, default=lambda: ["learn_understand"], nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    course: Mapped["AnalyticsCourse"] = relationship("AnalyticsCourse", back_populates="modules")
+    lessons: Mapped[list["AnalyticsLesson"]] = relationship(
+        "AnalyticsLesson", back_populates="module", cascade="all, delete-orphan", order_by="AnalyticsLesson.sort_order"
+    )
+    topics: Mapped[list["AnalyticsTopic"]] = relationship(
+        "AnalyticsTopic", back_populates="module", cascade="all, delete-orphan", order_by="AnalyticsTopic.sort_order"
+    )
+
+
+class AnalyticsLesson(Base):
+    __tablename__ = "analytics_lessons"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    module_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_modules.id", ondelete="CASCADE"), nullable=False, index=True)
+    slug: Mapped[str] = mapped_column(String(120), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    learning_objectives: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    concept_what: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    concept_why: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    concept_when: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    analogy: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_expected_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    line_explanations: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    predict_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    predict_options: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    predict_answer: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    predict_explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    summary_takeaways: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    common_mistakes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    reference_material: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    module: Mapped["AnalyticsModule"] = relationship("AnalyticsModule", back_populates="lessons")
+    topics: Mapped[list["AnalyticsTopic"]] = relationship("AnalyticsTopic", back_populates="lesson")
+
+
+class AnalyticsTopic(Base):
+    __tablename__ = "analytics_topics"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    module_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_modules.id", ondelete="CASCADE"), nullable=False, index=True)
+    lesson_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_lessons.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="not_taught", nullable=False, index=True)
+    allowed_functions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    allowed_concepts: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    prerequisite_topic_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    module: Mapped["AnalyticsModule"] = relationship("AnalyticsModule", back_populates="topics")
+    lesson: Mapped["AnalyticsLesson | None"] = relationship("AnalyticsLesson", back_populates="topics")
+
+
+class AnalyticsPrerequisite(Base):
+    __tablename__ = "analytics_prerequisites"
+    __table_args__ = (UniqueConstraint("topic_id", "prerequisite_topic_id", name="uq_analytics_prereq_pair"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    topic_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="CASCADE"), nullable=False)
+    prerequisite_topic_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="CASCADE"), nullable=False)
+
+
+class AnalyticsTopicPermission(Base):
+    __tablename__ = "analytics_topic_permissions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    topic_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="CASCADE"), nullable=False, index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=True, index=True)
+    can_practice: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsExample(Base):
+    __tablename__ = "analytics_examples"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    lesson_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_lessons.id", ondelete="CASCADE"), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expected_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+
+class AnalyticsLearningMaterial(Base):
+    __tablename__ = "analytics_learning_materials"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    lesson_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_lessons.id", ondelete="CASCADE"), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    material_type: Mapped[str] = mapped_column(String(40), default="notes", nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AnalyticsDataset(Base):
+    __tablename__ = "analytics_datasets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    filename: Mapped[str] = mapped_column(String(120), nullable=False)
+    category: Mapped[str] = mapped_column(String(80), default="General", nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(20), default="easy", nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    row_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    column_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    columns_meta: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    sample_rows: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    csv_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsDatasetVersion(Base):
+    __tablename__ = "analytics_dataset_versions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    dataset_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_datasets.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    csv_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    row_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AnalyticsPracticeSet(Base):
+    __tablename__ = "analytics_practice_sets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    course_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_courses.id", ondelete="SET NULL"), nullable=True)
+    module_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_modules.id", ondelete="SET NULL"), nullable=True, index=True)
+    library: Mapped[str] = mapped_column(String(60), default="numpy", nullable=False, index=True)
+    practice_level: Mapped[str] = mapped_column(String(40), default="guided_coding", nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(20), default="easy", nullable=False)
+    topic_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False, index=True)
+    assign_all: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    available_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ai_assistant_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ai_reveal_solution_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    questions: Mapped[list["AnalyticsQuestion"]] = relationship(
+        "AnalyticsQuestion", back_populates="practice_set", order_by="AnalyticsQuestion.sort_order"
+    )
+    assignments: Mapped[list["AnalyticsAssignment"]] = relationship(
+        "AnalyticsAssignment", back_populates="practice_set", cascade="all, delete-orphan"
+    )
+
+
+class AnalyticsQuestion(Base):
+    __tablename__ = "analytics_questions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    practice_set_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="SET NULL"), nullable=True, index=True)
+    course_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_courses.id", ondelete="SET NULL"), nullable=True)
+    module_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_modules.id", ondelete="SET NULL"), nullable=True, index=True)
+    topic_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="SET NULL"), nullable=True, index=True)
+    library: Mapped[str] = mapped_column(String(60), default="numpy", nullable=False, index=True)
+    topic_name: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    subtopic: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    practice_level: Mapped[str] = mapped_column(String(40), default="guided_coding", nullable=False)
+    question_type: Mapped[str] = mapped_column(String(40), default="guided_coding", nullable=False, index=True)
+    difficulty: Mapped[str] = mapped_column(String(20), default="easy", nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    question_text: Mapped[str] = mapped_column(Text, nullable=False)
+    learning_objective: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    instructions: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    code_snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    starter_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    reference_solution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_format: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    output_format: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    constraints: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_input: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    example_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    options: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    correct_answer: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    required_concepts: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    required_functions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    prerequisite_topics: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    curriculum_validation_status: Mapped[str] = mapped_column(String(30), default="valid", nullable=False)
+    validation_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    eval_mode: Mapped[str] = mapped_column(String(30), default="whitespace", nullable=False)
+    dataset_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_datasets.id", ondelete="SET NULL"), nullable=True)
+    execution_timeout_sec: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    memory_limit_mb: Mapped[int] = mapped_column(Integer, default=512, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False, index=True)
+    is_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    practice_set: Mapped["AnalyticsPracticeSet | None"] = relationship("AnalyticsPracticeSet", back_populates="questions")
+    hints: Mapped[list["AnalyticsHint"]] = relationship("AnalyticsHint", back_populates="question", cascade="all, delete-orphan", order_by="AnalyticsHint.hint_order")
+    test_cases: Mapped[list["AnalyticsTestCase"]] = relationship("AnalyticsTestCase", back_populates="question", cascade="all, delete-orphan", order_by="AnalyticsTestCase.sort_order")
+
+
+class AnalyticsQuestionOption(Base):
+    __tablename__ = "analytics_question_options"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    option_text: Mapped[str] = mapped_column(Text, nullable=False)
+    is_correct: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+
+class AnalyticsHint(Base):
+    __tablename__ = "analytics_hints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    hint_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    hint_text: Mapped[str] = mapped_column(Text, nullable=False)
+
+    question: Mapped["AnalyticsQuestion"] = relationship("AnalyticsQuestion", back_populates="hints")
+
+
+class AnalyticsTestCase(Base):
+    __tablename__ = "analytics_test_cases"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    input_data: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expected_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+    question: Mapped["AnalyticsQuestion"] = relationship("AnalyticsQuestion", back_populates="test_cases")
+
+
+class AnalyticsReferenceSolution(Base):
+    __tablename__ = "analytics_reference_solutions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), unique=True, nullable=False)
+    solution_code: Mapped[str] = mapped_column(Text, nullable=False)
+    last_verified_status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False)
+    last_verified_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AnalyticsQuestionDataset(Base):
+    __tablename__ = "analytics_question_datasets"
+    __table_args__ = (UniqueConstraint("question_id", "dataset_id", name="uq_analytics_q_dataset"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False)
+    dataset_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_datasets.id", ondelete="CASCADE"), nullable=False)
+
+
+class AnalyticsAssignment(Base):
+    __tablename__ = "analytics_assignments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    practice_set_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="CASCADE"), nullable=False, index=True)
+    assignment_scope: Mapped[str] = mapped_column(String(20), default="batch", nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=True, index=True)
+    student_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=True, index=True)
+    assigned_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    practice_set: Mapped["AnalyticsPracticeSet"] = relationship("AnalyticsPracticeSet", back_populates="assignments")
+
+
+class AnalyticsAssignmentBatch(Base):
+    __tablename__ = "analytics_assignment_batches"
+    __table_args__ = (UniqueConstraint("practice_set_id", "batch_id", name="uq_analytics_set_batch"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    practice_set_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="CASCADE"), nullable=False)
+    batch_id: Mapped[str] = mapped_column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=False)
+
+
+class AnalyticsAssignmentStudent(Base):
+    __tablename__ = "analytics_assignment_students"
+    __table_args__ = (UniqueConstraint("practice_set_id", "student_id", name="uq_analytics_set_student"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    practice_set_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="CASCADE"), nullable=False)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
+
+
+class AnalyticsAttempt(Base):
+    __tablename__ = "analytics_attempts"
+    __table_args__ = (UniqueConstraint("question_id", "student_id", name="uq_analytics_attempt_q_stu"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    practice_set_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="SET NULL"), nullable=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(30), default="not_started", nullable=False)
+    last_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    selected_answer: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    attempts_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    correct_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hints_revealed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    best_passed_tests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    time_taken_sec: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsSubmission(Base):
+    __tablename__ = "analytics_submissions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    attempt_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_attempts.id", ondelete="SET NULL"), nullable=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    submitted_code: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    submitted_answer: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    submission_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    is_correct: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    passed_test_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_test_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    execution_time_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    friendly_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    chart_images: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    test_results: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class AnalyticsTopicProgress(Base):
+    __tablename__ = "analytics_topic_progress"
+    __table_args__ = (UniqueConstraint("topic_id", "student_id", name="uq_analytics_topic_stu"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    topic_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    questions_attempted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    correct_answers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    incorrect_answers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    coding_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    successful_submissions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_submissions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    hints_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_time_sec: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    common_errors: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsStudentMastery(Base):
+    __tablename__ = "analytics_student_mastery"
+    __table_args__ = (UniqueConstraint("topic_id", "student_id", name="uq_analytics_mastery_stu"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    topic_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_topics.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    mastery_status: Mapped[str] = mapped_column(String(30), default="not_started", nullable=False)
+    accuracy_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    streak_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    recommended_action: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsFeedback(Base):
+    __tablename__ = "analytics_feedback"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=True, index=True)
+    practice_set_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_practice_sets.id", ondelete="CASCADE"), nullable=True, index=True)
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(60), nullable=False)
+    comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="open", nullable=False)
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class AnalyticsGenerationRequest(Base):
+    __tablename__ = "analytics_generation_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    course_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_courses.id", ondelete="SET NULL"), nullable=True)
+    module_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_modules.id", ondelete="SET NULL"), nullable=True)
+    library: Mapped[str] = mapped_column(String(60), default="numpy", nullable=False)
+    practice_level: Mapped[str] = mapped_column(String(40), default="guided_coding", nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(20), default="easy", nullable=False)
+    requested_count: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    generated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    provider_used: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    model_used: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="completed", nullable=False)
+    rejection_notes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("admins.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AnalyticsGeneratedQuestion(Base):
+    __tablename__ = "analytics_generated_questions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    generation_request_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_generation_requests.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="SET NULL"), nullable=True)
+    raw_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    accepted: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class AnalyticsValidationResult(Base):
+    __tablename__ = "analytics_validation_results"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    question_id: Mapped[str] = mapped_column(String(36), ForeignKey("analytics_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    is_valid: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    validation_summary: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    error_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

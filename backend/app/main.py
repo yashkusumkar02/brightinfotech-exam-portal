@@ -10,13 +10,14 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin_exams, admin_management, admin_questions, auth, practice, student_exam, visualizer
+from app.api import admin_exams, admin_management, admin_questions, analytics_admin, analytics_student, auth, practice, student_exam, visualizer
 from app.api.visualizer import seed_default_visualization_templates
 from app.core.config import get_settings
 from app.core.database import SessionLocal, init_db
 from app.models.models import Admin, ExamGenerationJob, ExamGenerationLog, InstituteSettings, QuestionBank
 from app.security.auth import hash_password
 from app.services.ai_provider_manager import ensure_default_ai_providers
+from app.services.analytics_seed_service import seed_default_analytics_curriculum
 from app.services.exam_lifecycle import sync_expired_exams
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ def bootstrap_initial_data() -> None:
             db.commit()
         ensure_default_ai_providers(db)
         seed_default_visualization_templates(db)
+        seed_default_analytics_curriculum(db)
 
         if settings.INITIAL_ADMIN_EMAIL and settings.INITIAL_ADMIN_PASSWORD:
             email = settings.INITIAL_ADMIN_EMAIL.strip().lower()
@@ -170,3 +172,5 @@ app.include_router(admin_exams.router, prefix="/api/v1")
 app.include_router(student_exam.router, prefix="/api/v1")
 app.include_router(visualizer.router, prefix="/api/v1")
 app.include_router(practice.router, prefix="/api/v1")
+app.include_router(analytics_admin.router, prefix="/api/v1")
+app.include_router(analytics_student.router, prefix="/api/v1")
